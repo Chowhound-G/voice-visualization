@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+const sourcePromise = readFile(
+  new URL("../app/VoiceStudio.tsx", import.meta.url),
+  "utf8",
+);
+
+function between(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+
+  assert.notEqual(start, -1, `Missing source marker: ${startMarker}`);
+  assert.notEqual(end, -1, `Missing source marker: ${endMarker}`);
+  return source.slice(start, end);
+}
+
+function topLevelCallback(source, namePattern, description) {
+  const declarations = [...source.matchAll(/^  const\s+(\w+)\s*=\s*useCallback\(/gm)];
+  const declaration = declarations.find((candidate) =>
+    namePattern.test(candidate[1]),
+  );
+
+  assert.ok(
+    declaration,
+    `Expected a dedicated ${description} callback`,
+  );
+
+  const start = declaration.index;
+  const nextDeclaration = source.indexOf("\n  const ", start + declaration[0].length);
+  return {
+    name: declaration[1],
+    block: source.slice(start, nextDeclaration === -1 ? source.length : nextDeclaration),
+  };
+}
+
+function transcriptWorker(source) {
+  return topLevelCallback(source, /transcrib/i, "audio transcription");
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+test("TC-TRX-001 transcript state is a timed cue list, not a prefilled freeform draft", async () => {
+  const source = await sourcePromise;
+
+  assert.match(
+    source,
+    /(?:type|interface)\s+(?:Transcript|Caption)Cue\b[\s\S]*?\bstart\s*:\s*number[\s\S]*?\bend\s*:\s*number[\s\S]*?\btext\s*:\s*string/,
+    "Caption data must retain start/end timestamps from transcription",
+  );
+  assert.match(
+    source,
+    /const\s*\[\s*(?:transcript|caption)Cues\s*,\s*set(?:Transcript|Caption)Cues\s*\]\s*=\s*useState<[^;\n]*\[\]>/,
+    "Expected cue-array state for generated subtitles",
+  );
+  assert.doesNotMatch(
+    source,
+    /placeholder=["']Paste the words|>Transcript draft</i,
+    "The empty studio must not begin with a manually entered transcript draft",
+  );
+  assert.doesNotMatch(
+    source,
+    /onChange=\{\(event\)\s*=>\s*setTranscript\(event\.target\.value\)\}/,
+    "A whole freeform transcript would discard cue timing",
+  );
+});
+
+test("TC-TRX-002 both uploaded and finalized recorded audio enter the transcription pipeline", async () => {
+  const source = await sourcePromise;
+  const handleFile = between(
+    source,
+    "const handleFile = useCallback",
+    "const togglePlayback = useCallback",
+  );
+  const startRecording = between(
+    source,
+    "const startRecording = useCallback",
+    "const handleFile = useCallback",
+  );
+  const stopEvent = between(
+    startRecording,
+    'recorder.addEventListener("stop"',
+    'recorder.addEventListener("error"',
+  );
+  const worker = transcriptWorker(source);
+  const workerCall = new RegExp(`${escapeRegExp(worker.name)}\\s*\\(`);
+
+  const uploadedFileIndex = handleFile.search(/const\s+file\s*=/);
+  const uploadCallIndex = handleFile.search(workerCall);
+  assert.ok(
+    uploadedFileIndex >= 0 && uploadCallIndex > uploadedFileIndex,
+    "Uploading a file must start transcription with the newly selected File",
+  );
+  const recordedBlobIndex = stopEvent.search(/const\s+blob\s*=/);
+  const recordingCallIndex = stopEvent.search(workerCall);
+  assert.ok(
+    recordedBlobIndex >= 0 && recordingCallIndex > recordedBlobIndex,
+    "A recording must start transcription only after its final Blob is assembled",
+  );
+  assert.match(worker.block, /async|await/);
+  assert.match(
+    worker.block,
+    /FormData|pipeline\s*\(|transcrib/i,
+    "The worker must send audio to, or run, a speech-to-text model",
+  );
+  assert.match(
+    source,
+    /isTranscribing|transcriptionState/,
+    "The UI must expose a transcription-in-progress state",
+  );
+});
+
+test("TC-TRX-003 canvas captions are selected from cue timestamps at media time", async () => {
+  const source = await sourcePromise;
+  const selector = between(
+    source,
+    "function captionAtTime",
+    "function formatCueTime",
+  );
+  const canvasEffect = between(
+    source,
+    "useEffect(() => {\n    const canvas = canvasRef.current",
+    "useEffect(() => {\n    return () => {",
+  );
+
+  assert.match(
+    canvasEffect,
+    /(?:transcript|caption)Cues/,
+    "The renderer must consume timed cues rather than evenly chunked phrases",
+  );
+  assert.match(
+    selector,
+    /time\s*>=?\s*\w+\.(?:start|startTime)|\w+\.(?:start|startTime)\s*<=?\s*time/,
+    "The active caption must begin according to its timestamp",
+  );
+  assert.match(
+    selector,
+    /time\s*<?=\s*\w+\.(?:end|endTime)|\w+\.(?:end|endTime)\s*>?=?\s*time/,
+    "The active caption must end according to its timestamp",
+  );
+  assert.match(
+    canvasEffect,
+    /captionAtTime\(\s*\w+\s*,\s*visualTime\s*\)/,
+    "The render loop must select a caption using the media's current visual time",
+  );
+  assert.match(
+    canvasEffect,
+    /\bcaption\s*(?:,|:\s*(?:captionAtTime\(|(?:active|current|timed)Caption))/,
+    "drawVoiceFrame must receive the selected timed caption",
+  );
+  assert.doesNotMatch(
+    canvasEffect,
+    /Math\.floor\(progress\s*\*\s*phrases\.length\)/,
+    "Evenly dividing playback by phrase count is not transcript synchronization",
+  );
+});
+
+test("TC-TRX-004 manual subtitle corrections preserve each cue's timestamps", async () => {
+  const source = await sourcePromise;
+  const editor = topLevelCallback(
+    source,
+    /(?:update|edit).*cue|cue.*(?:update|edit)/i,
+    "cue-text edit",
+  );
+
+  assert.match(editor.block, /set(?:Transcript|Caption)Cues\s*\(/);
+  assert.match(editor.block, /\.map\s*\(/);
+  assert.match(
+    editor.block,
+    /\{\s*\.\.\.\w+\s*,\s*text\s*[:,]/,
+    "Editing must spread the existing cue and replace only text, preserving start/end",
+  );
+  assert.match(
+    source,
+    /value=\{\s*(?:cue|caption)\.text\s*\}/,
+    "Generated cue text must be editable in the transcript surface",
+  );
+  assert.match(
+    source,
+    new RegExp(`onChange=\\{[\\s\\S]{0,220}${escapeRegExp(editor.name)}\\s*\\(`),
+    "Cue inputs must use the timing-preserving edit callback",
+  );
+});
+
+test("TC-TRX-005 a stale transcription response cannot overwrite a newer source", async () => {
+  const source = await sourcePromise;
+  const worker = transcriptWorker(source);
+  const resetMedia = between(
+    source,
+    "const resetMedia = useCallback",
+    "const exportVideo = useCallback",
+  );
+
+  assert.match(
+    source,
+    /const\s+transcription(?:Request|Session)Ref\s*=\s*useRef\(0\)/,
+    "Expected a monotonic transcription request/session ref",
+  );
+  assert.match(
+    worker.block,
+    /const\s+(?:request|session)Id\s*=\s*transcription(?:Request|Session)Ref\.current\s*\+\s*1/,
+    "Each source must capture a new transcription identity",
+  );
+  assert.match(
+    worker.block,
+    /transcription(?:Request|Session)Ref\.current\s*=\s*(?:request|session)Id/,
+  );
+  assert.match(
+    worker.block,
+    /if\s*\(\s*transcription(?:Request|Session)Ref\.current\s*!==\s*(?:request|session)Id\s*\)\s*return/,
+    "The identity must be checked after awaiting model output and before setting cues",
+  );
+
+  const guardIndex = worker.block.search(
+    /if\s*\(\s*transcription(?:Request|Session)Ref\.current\s*!==/,
+  );
+  const setterIndex = worker.block
+    .slice(Math.max(0, guardIndex))
+    .search(/set(?:Transcript|Caption)Cues\s*\(/);
+  assert.ok(
+    guardIndex >= 0 && setterIndex >= 0,
+    "Stale-response guard must run before applying transcript cues",
+  );
+  assert.match(
+    resetMedia,
+    /transcription(?:Request|Session)Ref\.current\s*\+=\s*1/,
+    "Reset must invalidate any transcription still in flight",
+  );
+});

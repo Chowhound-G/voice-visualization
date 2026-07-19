@@ -15,9 +15,12 @@ import {
   CircleStop,
   Download,
   FileAudio,
+  LoaderCircle,
   Mic,
   Pause,
+  Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Upload,
@@ -31,9 +34,38 @@ import {
 type AspectRatio = "portrait" | "square" | "landscape";
 type MotionLevel = "calm" | "balanced" | "energetic";
 type ExportState = "idle" | "preparing" | "recording" | "done";
+type TranscriptionState =
+  | "idle"
+  | "transcribing"
+  | "ready"
+  | "unavailable"
+  | "error";
+
+interface TranscriptWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+interface TranscriptCue {
+  id: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface TranscriptionPayload {
+  text: string;
+  language?: string;
+  duration?: number;
+  words?: TranscriptWord[];
+  error?: string;
+}
 
 const DEFAULT_TRANSCRIPT =
   "The most powerful stories often begin as nothing more than a voice. Give an idea room to breathe, and people will lean in to hear what comes next.";
+const INVISIBLE_CAPTION = "\u200C";
+const MAX_TRANSCRIPTION_BYTES = 25 * 1024 * 1024;
 
 const ASPECTS: Array<{
   id: AspectRatio;
@@ -50,9 +82,9 @@ const STYLE_OPTIONS: Array<{
   name: string;
   description: string;
 }> = [
-  { id: "aura", name: "Voice aura", description: "Soft & atmospheric" },
+  { id: "aura", name: "Aurora field", description: "Layered & luminous" },
   { id: "editorial", name: "Editorial", description: "Clear & considered" },
-  { id: "quote", name: "Kinetic quote", description: "Bold & direct" },
+  { id: "quote", name: "Kinetic quote", description: "Angular & cinematic" },
 ];
 
 const MOTION_OPTIONS: Array<{ id: MotionLevel; label: string; value: number }> = [
@@ -96,6 +128,107 @@ function chunkTranscript(text: string) {
   return phrases;
 }
 
+function buildEvenCues(
+  text: string,
+  durationHint = 0,
+  idPrefix = "fallback",
+): TranscriptCue[] {
+  const phrases = chunkTranscript(text);
+  const duration =
+    durationHint > 0 ? durationHint : Math.max(phrases.length * 4.2, 12);
+
+  return phrases.map((phrase, index) => ({
+    id: `${idPrefix}-${index}`,
+    start: (duration * index) / phrases.length,
+    end: (duration * (index + 1)) / phrases.length,
+    text: phrase,
+  }));
+}
+
+function buildTimedCues(
+  words: TranscriptWord[] | undefined,
+  fallbackText: string,
+  durationHint = 0,
+): TranscriptCue[] {
+  const timedWords = (words ?? []).filter(
+    (word) =>
+      word.word.trim() &&
+      Number.isFinite(word.start) &&
+      Number.isFinite(word.end) &&
+      word.end >= word.start,
+  );
+
+  if (!timedWords.length) {
+    if (!fallbackText.trim()) return [];
+    return buildEvenCues(fallbackText, durationHint);
+  }
+
+  const cues: TranscriptCue[] = [];
+  let buffer: TranscriptWord[] = [];
+
+  timedWords.forEach((word, index) => {
+    buffer.push(word);
+    const cueDuration = word.end - buffer[0].start;
+    const endsThought = /[.!?…,:;]$/.test(word.word.trim());
+    const isLast = index === timedWords.length - 1;
+    const shouldClose =
+      (buffer.length >= 4 && endsThought) ||
+      buffer.length >= 7 ||
+      cueDuration >= 3.2 ||
+      isLast;
+
+    if (!shouldClose) return;
+
+    const cueText = buffer
+      .map((item) => item.word.trim())
+      .join(" ")
+      .replace(/\s+([,.!?;:])/g, "$1");
+    cues.push({
+      id: `timed-${cues.length}`,
+      start: Math.max(0, buffer[0].start),
+      end: Math.max(buffer[0].start + 0.2, word.end),
+      text: cueText,
+    });
+    buffer = [];
+  });
+
+  return cues;
+}
+
+function buildBlankCues(durationHint: number): TranscriptCue[] {
+  const duration = Math.max(4, durationHint || 12);
+  const cueCount = Math.min(24, Math.max(1, Math.ceil(duration / 4)));
+
+  return Array.from({ length: cueCount }, (_, index) => ({
+    id: `manual-${index}`,
+    start: (duration * index) / cueCount,
+    end: (duration * (index + 1)) / cueCount,
+    text: "",
+  }));
+}
+
+function captionAtTime(cues: TranscriptCue[], time: number) {
+  return (
+    cues.find((cue) => time >= cue.start - 0.04 && time <= cue.end + 0.1)
+      ?.text || INVISIBLE_CAPTION
+  );
+}
+
+function formatCueTime(value: number) {
+  const rounded = Math.round(Math.max(0, value) * 10) / 10;
+  const minutes = Math.floor(rounded / 60);
+  const seconds = rounded - minutes * 60;
+  return `${minutes}:${seconds.toFixed(1).padStart(4, "0")}`;
+}
+
+function audioExtensionForType(type: string) {
+  if (type.includes("mp4") || type.includes("m4a")) return "m4a";
+  if (type.includes("ogg")) return "ogg";
+  if (type.includes("wav")) return "wav";
+  if (type.includes("mpeg") || type.includes("mp3")) return "mp3";
+  return "webm";
+}
+
 function getSupportedAudioMimeType() {
   if (typeof MediaRecorder === "undefined") return "";
   return (
@@ -136,7 +269,16 @@ export function VoiceStudio() {
   const [style, setStyle] = useState<VisualStyle>("aura");
   const [aspect, setAspect] = useState<AspectRatio>("portrait");
   const [motion, setMotion] = useState<MotionLevel>("balanced");
-  const [transcript, setTranscript] = useState(DEFAULT_TRANSCRIPT);
+  const [transcriptCues, setTranscriptCues] = useState<TranscriptCue[]>([]);
+  const [transcriptionState, setTranscriptionState] =
+    useState<TranscriptionState>("idle");
+  const [transcriptionError, setTranscriptionError] = useState<string | null>(
+    null,
+  );
+  const [transcriptionLanguage, setTranscriptionLanguage] = useState<
+    string | null
+  >(null);
+  const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [sourceName, setSourceName] = useState("Sample thought");
   const [sourceKind, setSourceKind] = useState<"demo" | "upload" | "recording">(
@@ -165,6 +307,9 @@ export function VoiceStudio() {
   );
   const micStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const sourceFileRef = useRef<File | null>(null);
+  const transcriptionRequestRef = useRef(0);
+  const transcriptionAbortRef = useRef<AbortController | null>(null);
   const microphoneRequestRef = useRef(0);
   const microphoneWaitTimerRef = useRef<number | null>(null);
   const recordingSessionRef = useRef(0);
@@ -172,7 +317,27 @@ export function VoiceStudio() {
   const previousMediaUrlRef = useRef<string | null>(null);
   const previousRmsRef = useRef(0);
 
-  const phrases = useMemo(() => chunkTranscript(transcript), [transcript]);
+  const demoCues = useMemo(
+    () => buildEvenCues(DEFAULT_TRANSCRIPT, 18, "demo"),
+    [],
+  );
+  const transcriptWordCount = useMemo(
+    () =>
+      transcriptCues.reduce(
+        (total, cue) =>
+          total + cue.text.trim().split(/\s+/).filter(Boolean).length,
+        0,
+      ),
+    [transcriptCues],
+  );
+  const activeCueId = useMemo(
+    () =>
+      transcriptCues.find(
+        (cue) =>
+          currentTime >= cue.start - 0.04 && currentTime <= cue.end + 0.1,
+      )?.id ?? null,
+    [currentTime, transcriptCues],
+  );
   const selectedMotion =
     MOTION_OPTIONS.find((option) => option.id === motion)?.value ?? 1;
   const selectedAspect = ASPECTS.find((item) => item.id === aspect)!;
@@ -257,6 +422,92 @@ export function VoiceStudio() {
     [stopPlayback],
   );
 
+  const transcribeAudio = useCallback(async (file: File) => {
+    sourceFileRef.current = file;
+    const requestId = transcriptionRequestRef.current + 1;
+    transcriptionRequestRef.current = requestId;
+    transcriptionAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcriptionAbortRef.current = controller;
+
+    setTranscriptCues([]);
+    setTranscriptionLanguage(null);
+    setTranscriptionError(null);
+    setIsEditingTranscript(false);
+    setExportNotice(null);
+
+    if (file.size > MAX_TRANSCRIPTION_BYTES) {
+      transcriptionAbortRef.current = null;
+      setTranscriptionState("error");
+      setTranscriptionError(
+        "This file is over the 25 MB transcription limit. Use a shorter or compressed audio file.",
+      );
+      return;
+    }
+
+    setTranscriptionState("transcribing");
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file, file.name);
+      const response = await fetch("/api/transcribe", {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+      const payload = (await response
+        .json()
+        .catch(() => ({}))) as TranscriptionPayload;
+
+      if (transcriptionRequestRef.current !== requestId) return;
+      if (!response.ok) {
+        setTranscriptionState(response.status === 503 ? "unavailable" : "error");
+        setTranscriptionError(
+          payload.error ||
+            "Automatic captions could not be generated. Your audio is still ready to use.",
+        );
+        return;
+      }
+
+      const cues = buildTimedCues(
+        payload.words,
+        payload.text ?? "",
+        payload.duration,
+      );
+      if (!cues.length) {
+        setTranscriptionState("error");
+        setTranscriptionError(
+          "No speech was detected in this audio. Try a clearer recording or another file.",
+        );
+        return;
+      }
+
+      setTranscriptCues(cues);
+      setTranscriptionLanguage(payload.language ?? null);
+      if (payload.duration && payload.duration > 0) {
+        setDuration(payload.duration);
+      }
+      setTranscriptionState("ready");
+      setExportNotice("Timed captions are ready and synced to your audio.");
+    } catch (transcriptionFailure) {
+      if (
+        transcriptionFailure instanceof DOMException &&
+        transcriptionFailure.name === "AbortError"
+      ) {
+        return;
+      }
+      if (transcriptionRequestRef.current !== requestId) return;
+      setTranscriptionState("error");
+      setTranscriptionError(
+        "Automatic captions could not be generated. Check your connection and try again.",
+      );
+    } finally {
+      if (transcriptionRequestRef.current === requestId) {
+        transcriptionAbortRef.current = null;
+      }
+    }
+  }, []);
+
   const stopRecording = useCallback(() => {
     const recorder = recorderRef.current;
     if (recorder && recorder.state !== "inactive") {
@@ -339,6 +590,15 @@ export function VoiceStudio() {
       setError(null);
       setShowMicrophoneHelp(false);
       micStreamRef.current = stream;
+      transcriptionRequestRef.current += 1;
+      transcriptionAbortRef.current?.abort();
+      transcriptionAbortRef.current = null;
+      sourceFileRef.current = null;
+      setTranscriptCues([]);
+      setTranscriptionState("idle");
+      setTranscriptionError(null);
+      setTranscriptionLanguage(null);
+      setIsEditingTranscript(false);
 
       const mimeType = getSupportedAudioMimeType();
       const recorder = mimeType
@@ -399,6 +659,11 @@ export function VoiceStudio() {
           return;
         }
         const url = URL.createObjectURL(blob);
+        const recordingFile = new File(
+          [blob],
+          `voice-recording.${audioExtensionForType(type)}`,
+          { type: type || "audio/webm" },
+        );
         await applyMediaUrl(
           url,
           "Fresh recording",
@@ -406,7 +671,8 @@ export function VoiceStudio() {
           capturedDuration,
         );
         setIsFinalizingRecording(false);
-        setExportNotice("Recording ready. Press play to review it.");
+        setExportNotice("Recording ready. Creating timed captions…");
+        await transcribeAudio(recordingFile);
       });
 
       recorder.addEventListener("error", () => {
@@ -465,6 +731,7 @@ export function VoiceStudio() {
     sourceKind,
     sourceName,
     stopPlayback,
+    transcribeAudio,
   ]);
 
   const handleFile = useCallback(
@@ -482,8 +749,9 @@ export function VoiceStudio() {
       const url = URL.createObjectURL(file);
       await applyMediaUrl(url, file.name, "upload");
       event.target.value = "";
+      await transcribeAudio(file);
     },
-    [applyMediaUrl],
+    [applyMediaUrl, transcribeAudio],
   );
 
   const togglePlayback = useCallback(async () => {
@@ -509,6 +777,10 @@ export function VoiceStudio() {
   }, [ensurePlaybackGraph, exportState, mediaUrl]);
 
   const resetMedia = useCallback(async () => {
+    transcriptionRequestRef.current += 1;
+    transcriptionAbortRef.current?.abort();
+    transcriptionAbortRef.current = null;
+    sourceFileRef.current = null;
     microphoneRequestRef.current += 1;
     if (microphoneWaitTimerRef.current !== null) {
       window.clearTimeout(microphoneWaitTimerRef.current);
@@ -529,11 +801,47 @@ export function VoiceStudio() {
     setRecordingTime(0);
     setError(null);
     setShowMicrophoneHelp(false);
+    setTranscriptCues([]);
+    setTranscriptionState("idle");
+    setTranscriptionError(null);
+    setTranscriptionLanguage(null);
+    setIsEditingTranscript(false);
     setIsRequestingMic(false);
     setIsFinalizingRecording(false);
     setExportState("idle");
     setExportNotice(null);
   }, [stopPlayback, stopRecording]);
+
+  const updateTranscriptCue = useCallback((cueId: string, text: string) => {
+    setTranscriptCues((currentCues) =>
+      currentCues.map((cue) =>
+        cue.id === cueId ? { ...cue, text: text.slice(0, 180) } : cue,
+      ),
+    );
+  }, []);
+
+  const seekToCue = useCallback((cue: TranscriptCue) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.currentTime = cue.start;
+    setCurrentTime(cue.start);
+  }, []);
+
+  const retryTranscription = useCallback(() => {
+    const file = sourceFileRef.current;
+    if (file) void transcribeAudio(file);
+  }, [transcribeAudio]);
+
+  const createManualCueTrack = useCallback(() => {
+    setTranscriptCues(buildBlankCues(duration));
+    setTranscriptionState("ready");
+    setTranscriptionError(null);
+    setTranscriptionLanguage(null);
+    setIsEditingTranscript(true);
+    setExportNotice(
+      "A manual cue track is ready. Add corrections without changing its timing.",
+    );
+  }, [duration]);
 
   const exportVideo = useCallback(async () => {
     const audio = audioRef.current;
@@ -702,25 +1010,30 @@ export function VoiceStudio() {
           : prefersReducedMotion
             ? 0
             : timestamp / 1000;
-      const visualDuration = duration || Math.max(phrases.length * 4.5, 12);
+      const demoDuration = demoCues.at(-1)?.end ?? 18;
+      const visualDuration = duration || demoDuration;
       const progress = mediaUrl
         ? Math.min(1, visualTime / Math.max(visualDuration, 0.1))
         : (visualTime % visualDuration) / visualDuration;
-      const phraseIndex = Math.min(
-        phrases.length - 1,
-        Math.floor(progress * phrases.length),
-      );
+      const caption = isRecording
+        ? "Listening to your voice…"
+        : mediaUrl
+          ? transcriptionState === "transcribing"
+            ? "Transcribing your voice…"
+            : captionAtTime(transcriptCues, visualTime)
+          : captionAtTime(demoCues, visualTime % demoDuration);
 
       drawVoiceFrame(context, {
         width,
         height,
         time: visualTime,
+        duration: mediaUrl ? duration : demoDuration,
         features: smoothed,
         style,
         intensity: prefersReducedMotion
           ? Math.min(0.28, selectedMotion)
           : selectedMotion,
-        caption: phrases[Math.max(0, phraseIndex)],
+        caption,
         speaker:
           sourceKind === "demo"
             ? "MAYA CHEN · THE OPEN ROOM"
@@ -739,17 +1052,21 @@ export function VoiceStudio() {
   }, [
     aspect,
     duration,
+    demoCues,
     isRecording,
     mediaUrl,
-    phrases,
     selectedMotion,
     sourceKind,
     sourceName,
     style,
+    transcriptCues,
+    transcriptionState,
   ]);
 
   useEffect(() => {
     return () => {
+      transcriptionRequestRef.current += 1;
+      transcriptionAbortRef.current?.abort();
       microphoneRequestRef.current += 1;
       if (microphoneWaitTimerRef.current !== null) {
         window.clearTimeout(microphoneWaitTimerRef.current);
@@ -983,7 +1300,13 @@ export function VoiceStudio() {
                 </span>
                 <span>
                   <strong>{sourceName}</strong>
-                  <small>{duration ? formatTime(duration) : "Reading audio…"}</small>
+                  <small>
+                    {transcriptionState === "transcribing"
+                      ? "Creating timed captions…"
+                      : duration
+                        ? formatTime(duration)
+                        : "Reading audio…"}
+                  </small>
                 </span>
                 <Check size={16} aria-label="Audio ready" />
               </div>
@@ -1036,22 +1359,172 @@ export function VoiceStudio() {
 
           <section className="control-section transcript-section" aria-labelledby="transcript-heading">
             <div className="section-heading">
-              <h2 id="transcript-heading">Transcript draft</h2>
-              <span>{transcript.trim().split(/\s+/).filter(Boolean).length} words</span>
+              <h2 id="transcript-heading">Timed transcript</h2>
+              {transcriptionState === "ready" ? (
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={() => setIsEditingTranscript((current) => !current)}
+                >
+                  <Pencil size={12} />
+                  {isEditingTranscript ? "Done editing" : "Edit captions"}
+                </button>
+              ) : (
+                <span>
+                  {transcriptionState === "transcribing"
+                    ? "Listening…"
+                    : mediaUrl
+                      ? "Awaiting captions"
+                      : "Audio first"}
+                </span>
+              )}
             </div>
-            <label className="transcript-field">
-              <span className="visually-hidden">Transcript text</span>
-              <textarea
-                value={transcript}
-                onChange={(event) => setTranscript(event.target.value)}
-                rows={4}
-                maxLength={500}
-                placeholder="Paste the words you want to show…"
-              />
-              <small>
-                <Sparkles size={12} /> Phrases are paced evenly in this prototype
-              </small>
-            </label>
+
+            {!mediaUrl && !isRecording && (
+              <div className="transcript-empty">
+                <span className="transcript-state-icon" aria-hidden="true">
+                  <Sparkles size={17} />
+                </span>
+                <div>
+                  <strong>Captions arrive with your audio</strong>
+                  <p>
+                    Upload or record first. Speech is turned into timed subtitle
+                    cues automatically.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {isRecording && (
+              <div className="transcript-processing" role="status">
+                <span className="live-listening-dot" aria-hidden="true" />
+                <div>
+                  <strong>Listening to your take</strong>
+                  <p>Timed captions will be generated when you stop.</p>
+                </div>
+              </div>
+            )}
+
+            {!isRecording && transcriptionState === "transcribing" && (
+              <div className="transcript-processing" role="status">
+                <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
+                <div>
+                  <strong>Creating timed captions</strong>
+                  <p>Whisper is aligning each word to the audio.</p>
+                </div>
+              </div>
+            )}
+
+            {!isRecording &&
+              (transcriptionState === "unavailable" ||
+                transcriptionState === "error") && (
+                <div className="transcript-empty is-warning" role="status">
+                  <span className="transcript-state-icon" aria-hidden="true">
+                    <AudioLines size={17} />
+                  </span>
+                  <div>
+                    <strong>
+                      {transcriptionState === "unavailable"
+                        ? "Whisper needs to be connected"
+                        : "Captions need another pass"}
+                    </strong>
+                    <p>{transcriptionError}</p>
+                    {mediaUrl && (
+                      <div className="transcript-fallback-actions">
+                        <button
+                          className="text-button transcript-retry"
+                          type="button"
+                          onClick={retryTranscription}
+                        >
+                          <RefreshCw size={12} /> Try transcription again
+                        </button>
+                        <button
+                          className="text-button transcript-retry"
+                          type="button"
+                          onClick={createManualCueTrack}
+                        >
+                          <Pencil size={12} /> Create manual cue track
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+            {!isRecording &&
+              mediaUrl &&
+              transcriptionState === "idle" && (
+                <div className="transcript-processing" role="status">
+                  <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
+                  <div>
+                    <strong>Preparing your audio</strong>
+                    <p>Timed captions will begin in a moment.</p>
+                  </div>
+                </div>
+              )}
+
+            {transcriptionState === "ready" && transcriptCues.length > 0 && (
+              <>
+                <div
+                  className={`caption-timeline ${isEditingTranscript ? "is-editing" : ""}`}
+                  aria-label="Synced subtitle cues"
+                >
+                  {transcriptCues.map((cue, index) => (
+                    <div
+                      className={`caption-cue ${activeCueId === cue.id ? "is-active" : ""}`}
+                      key={cue.id}
+                    >
+                      <button
+                        className="cue-time"
+                        type="button"
+                        onClick={() => seekToCue(cue)}
+                        aria-label={`Jump to caption ${index + 1} at ${formatCueTime(cue.start)}`}
+                      >
+                        <span>{formatCueTime(cue.start)}</span>
+                        <i aria-hidden="true" />
+                        <span>{formatCueTime(cue.end)}</span>
+                      </button>
+                      {isEditingTranscript ? (
+                        <textarea
+                          value={cue.text}
+                          rows={2}
+                          maxLength={180}
+                          aria-label={`Edit caption ${index + 1}`}
+                          onFocus={() => seekToCue(cue)}
+                          onChange={(event) =>
+                            updateTranscriptCue(cue.id, event.target.value)
+                          }
+                        />
+                      ) : (
+                        <button
+                          className="cue-text"
+                          type="button"
+                          onClick={() => seekToCue(cue)}
+                        >
+                          {cue.text || <em>Empty caption</em>}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <div className="transcript-meta">
+                  <span>
+                    <Sparkles size={11} /> {transcriptWordCount} words ·{" "}
+                    {transcriptCues.length} timed cues
+                    {transcriptionLanguage
+                      ? ` · ${transcriptionLanguage.toUpperCase()}`
+                      : ""}
+                  </span>
+                  <button
+                    className="text-button"
+                    type="button"
+                    onClick={retryTranscription}
+                  >
+                    <RefreshCw size={11} /> Re-transcribe
+                  </button>
+                </div>
+              </>
+            )}
           </section>
 
           {error && (
@@ -1090,6 +1563,7 @@ export function VoiceStudio() {
               !mediaUrl ||
               isRecording ||
               isFinalizingRecording ||
+              transcriptionState === "transcribing" ||
               exportState === "preparing" ||
               exportState === "recording"
             }
@@ -1106,8 +1580,8 @@ export function VoiceStudio() {
             {exportState === "done" ? <Check size={18} /> : <Download size={18} />}
           </button>
           <p className="export-note">
-            First slice: browser-rendered WebM. Automatic transcription and MP4
-            rendering come next.
+            Word-timed captions and reactive motion are rendered together into
+            the browser-generated WebM preview.
           </p>
         </aside>
       </section>
@@ -1124,8 +1598,8 @@ export function VoiceStudio() {
         <div>
           <span className="promise-index">02</span>
           <span>
-            <strong>Meaning-led</strong>
-            <small>Short phrases keep ideas readable</small>
+            <strong>Word-timed</strong>
+            <small>Captions stay synchronized and editable</small>
           </span>
         </div>
         <ChevronRight size={17} aria-hidden="true" />

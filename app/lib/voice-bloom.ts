@@ -195,25 +195,25 @@ function paletteFor(style: VisualStyle, customAccent?: string): Palette {
 
   if (style === "quote") {
     return {
-      background: "#100E1B",
-      backgroundEnd: "#241743",
-      surface: "#302552",
+      background: "#120A11",
+      backgroundEnd: "#321322",
+      surface: "#482234",
       text: "#FFF9EF",
-      muted: "#BDB3D2",
-      accent: customAccent || "#FFB35C",
-      accentTwo: "#E381FF",
-      inkOnAccent: "#17101E",
+      muted: "#C6ABB8",
+      accent: customAccent || "#FFB45E",
+      accentTwo: "#FF668E",
+      inkOnAccent: "#1B0D12",
     };
   }
 
   return {
-    background: "#070813",
-    backgroundEnd: "#171027",
-    surface: "#28243C",
+    background: "#060B14",
+    backgroundEnd: "#17142B",
+    surface: "#242A42",
     text: "#F8F7FF",
-    muted: "#AAA6BC",
-    accent: customAccent || "#B895FF",
-    accentTwo: "#62E7D1",
+    muted: "#A9B1C8",
+    accent: customAccent || "#A78BFA",
+    accentTwo: "#5FE3CF",
     inkOnAccent: "#0C0B14",
   };
 }
@@ -366,37 +366,60 @@ function drawAuraBackdrop(
   height: number,
   time: number,
   palette: Palette,
+  seed: number,
 ) {
-  const spacing = Math.max(28, Math.min(width, height) * 0.055);
+  const unit = Math.min(width, height);
+  const spacing = Math.max(34, unit * 0.075);
+
   ctx.save();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.022)";
+  ctx.translate(-height * 0.08, 0);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.026)";
   ctx.lineWidth = 1;
-  for (let x = ((time * 2.2) % spacing) - spacing; x <= width; x += spacing) {
+  for (
+    let x = ((time * 1.25) % spacing) - spacing;
+    x <= width + height * 0.28;
+    x += spacing
+  ) {
     ctx.beginPath();
     ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
+    ctx.lineTo(x - height * 0.2, height);
     ctx.stroke();
   }
-  for (let y = 0; y <= height; y += spacing) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
+  ctx.restore();
 
+  ctx.save();
   ctx.globalCompositeOperation = "screen";
   const glow = ctx.createRadialGradient(
-    width * 0.24,
-    height * 0.45,
+    width * 0.22,
+    height * 0.48,
     0,
-    width * 0.24,
-    height * 0.45,
-    Math.min(width, height) * 0.55,
+    width * 0.22,
+    height * 0.48,
+    unit * 0.7,
   );
-  glow.addColorStop(0, rgba(palette.accentTwo, 0.08));
+  glow.addColorStop(0, rgba(palette.accentTwo, 0.105));
+  glow.addColorStop(0.42, rgba(palette.accent, 0.035));
   glow.addColorStop(1, "rgba(0, 0, 0, 0)");
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
+
+  const starCount = width > height ? 42 : 32;
+  for (let index = 0; index < starCount; index += 1) {
+    const x = fract(
+      deterministicNoise(index * 0.91 + 4.1, seed) * 2.17 + index * 0.618,
+    );
+    const y = fract(
+      deterministicNoise(index * 1.37 + 7.8, seed + 2.4) * 1.73 + index * 0.381,
+    );
+    const shimmer =
+      0.5 + 0.5 * Math.sin(time * 0.42 + index * 1.73 + seed * 0.3);
+    const size = Math.max(1, unit * (0.0012 + shimmer * 0.0011));
+    ctx.fillStyle = rgba(
+      index % 4 === 0 ? palette.accentTwo : palette.text,
+      0.045 + shimmer * 0.13,
+    );
+    ctx.fillRect(x * width, (0.13 + y * 0.48) * height, size, size);
+  }
   ctx.restore();
 }
 
@@ -437,64 +460,141 @@ function drawQuoteBackdrop(
   palette: Palette,
 ) {
   const unit = Math.min(width, height);
+
   ctx.save();
-  ctx.translate(width * 0.82, height * 0.2);
-  ctx.rotate(-0.18 + Math.sin(time * 0.12) * 0.025);
-  ctx.fillStyle = rgba(palette.accent, 0.1);
-  roundedRect(ctx, -unit * 0.22, -unit * 0.12, unit * 0.48, unit * 0.22, unit * 0.04);
-  ctx.fill();
-  ctx.strokeStyle = rgba(palette.accentTwo, 0.2);
-  ctx.lineWidth = Math.max(1, unit * 0.002);
-  roundedRect(ctx, -unit * 0.16, -unit * 0.17, unit * 0.39, unit * 0.34, unit * 0.05);
-  ctx.stroke();
+  ctx.translate(width * 0.5, height * 0.34);
+  ctx.rotate(-0.14 + Math.sin(time * 0.1) * 0.012);
+  const plateWidth = width * 1.08;
+  const plateHeight = unit * 0.19;
+  const plate = ctx.createLinearGradient(-plateWidth / 2, 0, plateWidth / 2, 0);
+  plate.addColorStop(0, "rgba(0, 0, 0, 0)");
+  plate.addColorStop(0.24, rgba(palette.accentTwo, 0.035));
+  plate.addColorStop(0.7, rgba(palette.accent, 0.105));
+  plate.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.fillStyle = plate;
+  ctx.fillRect(-plateWidth / 2, -plateHeight / 2, plateWidth, plateHeight);
   ctx.restore();
 
   ctx.save();
-  ctx.fillStyle = "rgba(255, 255, 255, 0.028)";
-  ctx.font = `800 ${unit * 0.42}px Georgia, serif`;
+  ctx.strokeStyle = rgba(palette.text, 0.055);
+  ctx.lineWidth = Math.max(1, unit * 0.0015);
+  const railGap = Math.max(30, unit * 0.075);
+  for (let offset = -height; offset < width + height; offset += railGap) {
+    ctx.beginPath();
+    ctx.moveTo(offset + time * 0.8, 0);
+    ctx.lineTo(offset - height * 0.28 + time * 0.8, height);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.fillStyle = rgba(palette.text, 0.035);
+  ctx.font = `800 ${unit * 0.38}px Georgia, serif`;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.fillText("“", width * 0.045, height * 0.19);
+  ctx.fillText("“", width * 0.035, height * 0.14);
+
+  ctx.strokeStyle = rgba(palette.accent, 0.48);
+  ctx.lineWidth = Math.max(2, unit * 0.004);
+  const corner = unit * 0.055;
+  const right = width - Math.max(22, width * 0.06);
+  const top = Math.max(22, height * 0.075);
+  ctx.beginPath();
+  ctx.moveTo(right - corner, top);
+  ctx.lineTo(right, top);
+  ctx.lineTo(right, top + corner);
+  ctx.stroke();
   ctx.restore();
 }
 
-function organicPath(
-  ctx: CanvasRenderingContext2D,
-  centerX: number,
-  centerY: number,
-  radius: number,
+function auraRibbonY(
+  position: number,
+  layer: number,
+  unit: number,
   time: number,
   features: NormalizedFeatures,
   seed: number,
   motion: number,
-  phaseOffset: number,
 ) {
-  const points = 112;
+  const phase = layer * 0.72 + seed * 0.37;
+  const edge = Math.pow(Math.sin(position * Math.PI), 0.72);
+  const sampledWave = waveformAt(
+    features,
+    fract(position + layer * 0.027),
+    time,
+    seed + layer * 0.51,
+  );
+  const slowFlow =
+    Math.sin(position * Math.PI * (2.1 + layer * 0.13) + time * 0.28 * motion + phase) *
+    unit *
+    (0.017 + features.bass * 0.026);
+  const detail =
+    Math.sin(position * Math.PI * 6.5 - time * 0.22 * motion + phase * 1.8) *
+    unit *
+    (0.004 + features.mid * 0.011);
+  const voice =
+    sampledWave *
+    edge *
+    unit *
+    (0.018 + features.amplitude * 0.105) *
+    motion;
+  return slowFlow + detail + voice;
+}
+
+function traceAuraRibbon(
+  ctx: CanvasRenderingContext2D,
+  startX: number,
+  endX: number,
+  centerY: number,
+  thickness: number,
+  layer: number,
+  unit: number,
+  time: number,
+  features: NormalizedFeatures,
+  seed: number,
+  motion: number,
+) {
+  const points = 128;
   ctx.beginPath();
   for (let index = 0; index <= points; index += 1) {
     const position = index / points;
-    const angle = position * Math.PI * 2;
-    const sampledWave = waveformAt(
+    const edge = Math.pow(Math.sin(position * Math.PI), 0.62);
+    const energy = spectrumAt(
       features,
-      (position + phaseOffset * 0.031) % 1,
+      fract(position + layer * 0.044),
       time,
       seed,
     );
-    const organic =
-      Math.sin(angle * 3 + time * 0.62 * motion + phaseOffset) * 0.045 +
-      Math.sin(angle * 7 - time * 0.41 * motion + seed) * 0.018 +
-      deterministicNoise(index * 0.08 + phaseOffset, seed) * 0.008;
-    const audio = sampledWave * (0.035 + features.amplitude * 0.16) * motion;
-    const pointRadius = radius * (1 + organic * motion + audio);
-    const x = centerX + Math.cos(angle) * pointRadius;
-    const y = centerY + Math.sin(angle) * pointRadius;
+    const halfWidth = thickness * edge * (0.58 + energy * 0.62);
+    const x = lerp(startX, endX, position);
+    const y =
+      centerY +
+      auraRibbonY(position, layer, unit, time, features, seed, motion) -
+      halfWidth;
     if (index === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
+  }
+  for (let index = points; index >= 0; index -= 1) {
+    const position = index / points;
+    const edge = Math.pow(Math.sin(position * Math.PI), 0.62);
+    const energy = spectrumAt(
+      features,
+      fract(position + layer * 0.044),
+      time,
+      seed,
+    );
+    const halfWidth = thickness * edge * (0.58 + energy * 0.62);
+    const x = lerp(startX, endX, position);
+    const y =
+      centerY +
+      auraRibbonY(position, layer, unit, time, features, seed, motion) +
+      halfWidth;
+    ctx.lineTo(x, y);
   }
   ctx.closePath();
 }
 
-function drawAuraBloom(
+function drawAuraRibbons(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
@@ -506,70 +606,117 @@ function drawAuraBloom(
 ) {
   const unit = Math.min(width, height);
   const portrait = height > width * 1.18;
-  const centerX = width * 0.5;
-  const centerY = height * (portrait ? 0.37 : 0.43);
-  const baseRadius =
-    unit * (0.125 + features.bass * 0.055 + features.onset * 0.028);
+  const startX = width * (portrait ? 0.025 : 0.045);
+  const endX = width * (portrait ? 0.975 : 0.955);
+  const centerY = height * (portrait ? 0.37 : 0.4);
+  const layerCount = 7;
 
   ctx.save();
   ctx.globalCompositeOperation = "screen";
-  for (let layer = 3; layer >= 0; layer -= 1) {
-    const expansion = 1 + layer * 0.18;
-    organicPath(
+  for (let layer = layerCount - 1; layer >= 0; layer -= 1) {
+    const centeredLayer = layer - (layerCount - 1) / 2;
+    const layerY =
+      centerY +
+      centeredLayer * unit * 0.021 +
+      Math.sin(time * 0.16 * motion + layer + seed) * unit * 0.006;
+    const thickness =
+      unit *
+      (0.009 + features.bass * 0.012 + features.onset * 0.008) *
+      (1 + Math.abs(centeredLayer) * 0.06);
+    traceAuraRibbon(
       ctx,
-      centerX,
-      centerY,
-      baseRadius * expansion,
+      startX,
+      endX,
+      layerY,
+      thickness,
+      layer,
+      unit,
       time,
       features,
-      seed + layer * 0.83,
+      seed,
       motion,
-      layer,
     );
-    const layerGradient = ctx.createRadialGradient(
-      centerX - baseRadius * 0.32,
-      centerY - baseRadius * 0.38,
-      baseRadius * 0.05,
-      centerX,
-      centerY,
-      baseRadius * expansion,
-    );
-    layerGradient.addColorStop(0, rgba(palette.text, layer === 0 ? 0.82 : 0.14));
+    const layerGradient = ctx.createLinearGradient(startX, 0, endX, 0);
+    layerGradient.addColorStop(0, "rgba(0, 0, 0, 0)");
     layerGradient.addColorStop(
-      0.38,
-      rgba(layer % 2 ? palette.accentTwo : palette.accent, 0.38 - layer * 0.055),
+      0.19,
+      rgba(layer % 2 ? palette.accentTwo : palette.accent, 0.065),
     );
-    layerGradient.addColorStop(1, rgba(palette.accent, layer === 0 ? 0.09 : 0.015));
+    layerGradient.addColorStop(
+      0.5,
+      rgba(
+        layer % 2 ? palette.accent : palette.accentTwo,
+        0.11 + features.amplitude * 0.16,
+      ),
+    );
+    layerGradient.addColorStop(
+      0.82,
+      rgba(layer % 2 ? palette.accentTwo : palette.accent, 0.05),
+    );
+    layerGradient.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = layerGradient;
-    ctx.shadowColor = rgba(palette.accent, 0.32);
-    ctx.shadowBlur = unit * (0.035 + features.amplitude * 0.03);
+    ctx.shadowColor = rgba(
+      layer % 2 ? palette.accentTwo : palette.accent,
+      0.16 + features.amplitude * 0.12,
+    );
+    ctx.shadowBlur = unit * (0.018 + features.amplitude * 0.025);
     ctx.fill();
 
     ctx.shadowBlur = 0;
-    ctx.lineWidth = Math.max(1, unit * (0.0015 + (3 - layer) * 0.0007));
+    ctx.lineWidth = Math.max(0.75, unit * (0.0011 + (layer % 3) * 0.00035));
     ctx.strokeStyle = rgba(
       layer % 2 ? palette.accentTwo : palette.accent,
-      0.12 + (3 - layer) * 0.09,
+      0.11 + features.treble * 0.18,
     );
     ctx.stroke();
   }
 
-  const coreRadius = baseRadius * (0.34 + features.amplitude * 0.14);
-  const core = ctx.createRadialGradient(
-    centerX - coreRadius * 0.3,
-    centerY - coreRadius * 0.36,
-    0,
-    centerX,
-    centerY,
-    coreRadius,
-  );
-  core.addColorStop(0, "rgba(255, 255, 255, 0.95)");
-  core.addColorStop(0.32, rgba(palette.accentTwo, 0.82));
-  core.addColorStop(1, rgba(palette.accent, 0.04));
-  ctx.fillStyle = core;
+  const filament = ctx.createLinearGradient(startX, 0, endX, 0);
+  filament.addColorStop(0, "rgba(0, 0, 0, 0)");
+  filament.addColorStop(0.28, rgba(palette.accent, 0.7));
+  filament.addColorStop(0.58, rgba(palette.text, 0.82));
+  filament.addColorStop(0.82, rgba(palette.accentTwo, 0.54));
+  filament.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.strokeStyle = filament;
+  ctx.lineWidth = Math.max(1.25, unit * 0.0026);
+  ctx.shadowColor = rgba(palette.accentTwo, 0.42);
+  ctx.shadowBlur = unit * (0.012 + features.amplitude * 0.02);
   ctx.beginPath();
-  ctx.arc(centerX, centerY, coreRadius, 0, Math.PI * 2);
-  ctx.fill();
+  const filamentPoints = 144;
+  for (let index = 0; index <= filamentPoints; index += 1) {
+    const position = index / filamentPoints;
+    const x = lerp(startX, endX, position);
+    const y =
+      centerY +
+      auraRibbonY(position, 3, unit, time, features, seed + 1.7, motion) * 0.84;
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+  const glintCount = width > height ? 18 : 13;
+  for (let index = 0; index < glintCount; index += 1) {
+    const position = fract(index * 0.618 + seed * 0.071 + time * 0.008 * motion);
+    const x = lerp(startX, endX, position);
+    const layer = index % layerCount;
+    const y =
+      centerY +
+      (layer - 3) * unit * 0.021 +
+      auraRibbonY(position, layer, unit, time, features, seed, motion);
+    const size = unit * (0.002 + features.treble * 0.005 + (index % 3) * 0.0008);
+    ctx.fillStyle = rgba(
+      index % 3 === 0 ? palette.text : palette.accentTwo,
+      0.12 + features.treble * 0.5,
+    );
+    ctx.beginPath();
+    ctx.moveTo(x, y - size * 1.8);
+    ctx.lineTo(x + size, y);
+    ctx.lineTo(x, y + size * 1.8);
+    ctx.lineTo(x - size, y);
+    ctx.closePath();
+    ctx.fill();
+  }
   ctx.restore();
 }
 
@@ -643,7 +790,24 @@ function drawEditorialWaveform(
   ctx.restore();
 }
 
-function drawQuotePulse(
+function traceKineticBlade(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  centerY: number,
+  width: number,
+  top: number,
+  bottom: number,
+  slant: number,
+) {
+  ctx.beginPath();
+  ctx.moveTo(x, centerY - top);
+  ctx.lineTo(x + width, centerY - top - slant);
+  ctx.lineTo(x + width, centerY + bottom - slant);
+  ctx.lineTo(x, centerY + bottom);
+  ctx.closePath();
+}
+
+function drawKineticQuote(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
@@ -655,52 +819,104 @@ function drawQuotePulse(
 ) {
   const unit = Math.min(width, height);
   const portrait = height > width * 1.18;
-  const centerX = width * (portrait ? 0.76 : 0.78);
-  const centerY = height * (portrait ? 0.34 : 0.4);
-  const baseRadius =
-    unit * (0.1 + features.bass * 0.055 + features.onset * 0.035);
+  const startX = width * (portrait ? 0.075 : 0.1);
+  const endX = width * (portrait ? 0.925 : 0.9);
+  const centerY = height * (portrait ? 0.35 : 0.37);
+  const bladeCount = portrait ? 23 : 31;
+  const step = (endX - startX) / bladeCount;
+  const bladeWidth = Math.max(2, step * 0.46);
+  const slant = unit * 0.014;
 
   ctx.save();
   ctx.globalCompositeOperation = "screen";
-  for (let ring = 0; ring < 5; ring += 1) {
-    const pulse = Math.sin(time * (0.72 + ring * 0.04) + ring + seed) * 0.025;
-    const radius = baseRadius * (1 + ring * 0.28 + pulse * motion);
+
+  for (let echo = 2; echo >= 0; echo -= 1) {
+    const echoOffset = echo * unit * 0.016;
     ctx.beginPath();
-    ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+    ctx.moveTo(startX - echoOffset, centerY + unit * (0.085 + echo * 0.012));
+    ctx.lineTo(startX + unit * 0.11, centerY - unit * (0.105 + echo * 0.018));
+    ctx.lineTo(endX + echoOffset, centerY - unit * (0.085 + echo * 0.012));
+    ctx.lineTo(endX - unit * 0.11, centerY + unit * (0.105 + echo * 0.018));
+    ctx.closePath();
     ctx.strokeStyle = rgba(
-      ring % 2 ? palette.accentTwo : palette.accent,
-      0.24 - ring * 0.035,
+      echo % 2 ? palette.accentTwo : palette.accent,
+      0.045 + (2 - echo) * 0.025,
     );
-    ctx.lineWidth = Math.max(1, unit * (0.004 - ring * 0.00045));
+    ctx.lineWidth = Math.max(1, unit * 0.0015);
     ctx.stroke();
   }
 
-  organicPath(
-    ctx,
-    centerX,
-    centerY,
-    baseRadius * (0.78 + features.amplitude * 0.22),
-    time,
-    features,
-    seed,
-    motion,
-    1,
-  );
-  const fill = ctx.createRadialGradient(
-    centerX - baseRadius * 0.3,
-    centerY - baseRadius * 0.3,
-    0,
-    centerX,
-    centerY,
-    baseRadius,
-  );
-  fill.addColorStop(0, rgba(palette.text, 0.88));
-  fill.addColorStop(0.25, rgba(palette.accent, 0.75));
-  fill.addColorStop(1, rgba(palette.accentTwo, 0.08));
-  ctx.fillStyle = fill;
-  ctx.shadowColor = rgba(palette.accentTwo, 0.42);
-  ctx.shadowBlur = unit * 0.04;
-  ctx.fill();
+  const sweepPosition = fract(time * 0.075 * motion + seed * 0.11);
+  for (let index = 0; index < bladeCount; index += 1) {
+    const position = (index + 0.5) / bladeCount;
+    const spectrum = spectrumAt(features, position, time, seed + 0.7);
+    const waveform = waveformAt(features, position, time, seed);
+    const voice = Math.abs(waveform);
+    const edge = Math.pow(Math.sin(position * Math.PI), 0.43);
+    const sweepDistance = Math.abs(position - sweepPosition);
+    const wrappedSweepDistance = Math.min(sweepDistance, 1 - sweepDistance);
+    const sweep = Math.max(0, 1 - wrappedSweepDistance * bladeCount * 0.34);
+    const totalHeight =
+      unit *
+      (0.032 +
+        spectrum * 0.13 +
+        voice * (0.025 + features.amplitude * 0.07) +
+        features.onset * 0.055) *
+      edge *
+      motion;
+    const balance = clamp(0.5 + waveform * 0.22, 0.28, 0.72);
+    const top = totalHeight * balance;
+    const bottom = totalHeight * (1 - balance);
+    const x = startX + index * step + (step - bladeWidth) / 2;
+
+    traceKineticBlade(
+      ctx,
+      x,
+      centerY,
+      bladeWidth,
+      top,
+      bottom,
+      slant * (0.45 + position * 0.55),
+    );
+    const blade = ctx.createLinearGradient(x, centerY - top, x, centerY + bottom);
+    const bladeColor = index % 5 === 0 ? palette.accentTwo : palette.accent;
+    blade.addColorStop(0, rgba(palette.text, 0.7 + sweep * 0.22));
+    blade.addColorStop(0.22, rgba(bladeColor, 0.66 + spectrum * 0.25));
+    blade.addColorStop(0.78, rgba(bladeColor, 0.2 + features.bass * 0.28));
+    blade.addColorStop(1, rgba(palette.accentTwo, 0.035));
+    ctx.fillStyle = blade;
+    ctx.shadowColor = rgba(bladeColor, 0.24 + sweep * 0.38);
+    ctx.shadowBlur = unit * (0.006 + sweep * 0.018);
+    ctx.fill();
+
+    if (spectrum > 0.18 || index % 4 === 0) {
+      const capWidth = bladeWidth * (0.58 + features.treble * 0.35);
+      ctx.fillStyle = rgba(
+        index % 5 === 0 ? palette.accentTwo : palette.text,
+        0.24 + features.treble * 0.48 + sweep * 0.18,
+      );
+      ctx.fillRect(
+        x + (bladeWidth - capWidth) / 2,
+        centerY - top - slant * (0.45 + position * 0.55) - unit * 0.008,
+        capWidth,
+        Math.max(1, unit * 0.0022),
+      );
+    }
+  }
+
+  ctx.shadowBlur = 0;
+  const axis = ctx.createLinearGradient(startX, 0, endX, 0);
+  axis.addColorStop(0, "rgba(0, 0, 0, 0)");
+  axis.addColorStop(0.18, rgba(palette.accent, 0.4));
+  axis.addColorStop(0.52, rgba(palette.text, 0.68));
+  axis.addColorStop(0.82, rgba(palette.accentTwo, 0.42));
+  axis.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.strokeStyle = axis;
+  ctx.lineWidth = Math.max(1, unit * 0.0021);
+  ctx.beginPath();
+  ctx.moveTo(startX, centerY);
+  ctx.lineTo(endX, centerY - slant);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -1040,10 +1256,10 @@ export function drawVoiceFrame(
     );
   } else if (style === "quote") {
     drawQuoteBackdrop(ctx, width, height, time, palette);
-    drawQuotePulse(ctx, width, height, time, features, palette, seed, motion);
+    drawKineticQuote(ctx, width, height, time, features, palette, seed, motion);
   } else {
-    drawAuraBackdrop(ctx, width, height, time, palette);
-    drawAuraBloom(ctx, width, height, time, features, palette, seed, motion);
+    drawAuraBackdrop(ctx, width, height, time, palette, seed);
+    drawAuraRibbons(ctx, width, height, time, features, palette, seed, motion);
   }
 
   drawHeader(ctx, width, height, title, speaker, style, palette);
