@@ -118,6 +118,20 @@ function getSupportedVideoMimeType() {
   );
 }
 
+function microphonePolicyAllows() {
+  const policyDocument = document as Document & {
+    featurePolicy?: { allowsFeature: (feature: string) => boolean };
+    permissionsPolicy?: { allowsFeature: (feature: string) => boolean };
+  };
+  const policy =
+    policyDocument.permissionsPolicy ?? policyDocument.featurePolicy;
+  try {
+    return policy?.allowsFeature("microphone") ?? true;
+  } catch {
+    return true;
+  }
+}
+
 export function VoiceStudio() {
   const [style, setStyle] = useState<VisualStyle>("aura");
   const [aspect, setAspect] = useState<AspectRatio>("portrait");
@@ -131,10 +145,12 @@ export function VoiceStudio() {
   const [isRecording, setIsRecording] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRequestingMic, setIsRequestingMic] = useState(false);
+  const [isFinalizingRecording, setIsFinalizingRecording] = useState(false);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [recordingTime, setRecordingTime] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [showMicrophoneHelp, setShowMicrophoneHelp] = useState(false);
   const [exportState, setExportState] = useState<ExportState>("idle");
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
@@ -149,7 +165,9 @@ export function VoiceStudio() {
   );
   const micStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const microphoneRequestRef = useRef(0);
+  const microphoneWaitTimerRef = useRef<number | null>(null);
+  const recordingSessionRef = useRef(0);
   const recordingStartedRef = useRef(0);
   const previousMediaUrlRef = useRef<string | null>(null);
   const previousRmsRef = useRef(0);
@@ -217,7 +235,12 @@ export function VoiceStudio() {
   }, []);
 
   const applyMediaUrl = useCallback(
-    async (url: string, name: string, kind: "upload" | "recording") => {
+    async (
+      url: string,
+      name: string,
+      kind: "upload" | "recording",
+      durationHint = 0,
+    ) => {
       stopPlayback();
       if (previousMediaUrlRef.current) {
         URL.revokeObjectURL(previousMediaUrlRef.current);
@@ -227,7 +250,7 @@ export function VoiceStudio() {
       setSourceName(name);
       setSourceKind(kind);
       setCurrentTime(0);
-      setDuration(0);
+      setDuration(durationHint);
       setExportNotice(null);
       setExportState("idle");
     },
@@ -236,24 +259,72 @@ export function VoiceStudio() {
 
   const stopRecording = useCallback(() => {
     const recorder = recorderRef.current;
-    if (recorder && recorder.state !== "inactive") recorder.stop();
-    micStreamRef.current?.getTracks().forEach((track) => track.stop());
-    micStreamRef.current = null;
+    if (recorder && recorder.state !== "inactive") {
+      setIsFinalizingRecording(true);
+      recorder.stop();
+    }
     setIsRecording(false);
   }, []);
 
   const startRecording = useCallback(async () => {
+    const previousSourceName = sourceName;
+    const previousSourceKind = sourceKind;
     setError(null);
+    setShowMicrophoneHelp(false);
     setExportNotice(null);
+    if (!window.isSecureContext) {
+      setError(
+        "Microphone recording requires a secure browser page. Open the published HTTPS site, or upload an audio file.",
+      );
+      setShowMicrophoneHelp(true);
+      return;
+    }
+    if (!microphonePolicyAllows()) {
+      setError(
+        "This embedded preview blocks microphone access. Open the studio in a new tab, then start recording there.",
+      );
+      setShowMicrophoneHelp(true);
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
-      setError("Microphone recording is not available in this browser.");
+      setError(
+        "This browser view cannot access a microphone. Open the studio in a new browser tab, or upload an audio file instead.",
+      );
+      setShowMicrophoneHelp(true);
+      return;
+    }
+    if (typeof MediaRecorder === "undefined") {
+      setError(
+        "Audio recording is not supported in this browser. You can still upload an audio file.",
+      );
       return;
     }
 
     setIsRequestingMic(true);
+    setIsFinalizingRecording(false);
     stopPlayback();
+    const microphoneRequestId = microphoneRequestRef.current + 1;
+    microphoneRequestRef.current = microphoneRequestId;
+    if (microphoneWaitTimerRef.current !== null) {
+      window.clearTimeout(microphoneWaitTimerRef.current);
+    }
+    microphoneWaitTimerRef.current = window.setTimeout(() => {
+      if (microphoneRequestRef.current !== microphoneRequestId) return;
+      setError(
+        "Still waiting for microphone permission. Check for a browser or macOS prompt, open the studio in a new tab, or upload an audio file.",
+      );
+      setShowMicrophoneHelp(true);
+    }, 8_000);
 
     try {
+      let visualizationContext: AudioContext | null = null;
+      try {
+        visualizationContext = ensureBaseAudioGraph();
+        void visualizationContext.resume().catch(() => undefined);
+      } catch {
+        // Recording still works when this browser cannot run the live visualizer.
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           autoGainControl: true,
@@ -261,55 +332,153 @@ export function VoiceStudio() {
           noiseSuppression: true,
         },
       });
-      const context = ensureBaseAudioGraph();
-      await context.resume();
-      context
-        .createMediaStreamSource(stream)
-        .connect(analyserRef.current!);
+      if (microphoneRequestRef.current !== microphoneRequestId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      setError(null);
+      setShowMicrophoneHelp(false);
+      micStreamRef.current = stream;
 
       const mimeType = getSupportedAudioMimeType();
       const recorder = mimeType
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      const startedAt = performance.now();
+      const sessionId = recordingSessionRef.current + 1;
+      let failed = false;
+      let microphoneSource: MediaStreamAudioSourceNode | null = null;
 
-      micStreamRef.current = stream;
+      if (visualizationContext && analyserRef.current) {
+        try {
+          microphoneSource =
+            visualizationContext.createMediaStreamSource(stream);
+          microphoneSource.connect(analyserRef.current);
+        } catch {
+          // Keep recording even if real-time audio analysis is unavailable.
+        }
+      }
+
+      recordingSessionRef.current = sessionId;
       recorderRef.current = recorder;
-      recordedChunksRef.current = [];
-      recordingStartedRef.current = performance.now();
+      recordingStartedRef.current = startedAt;
       setRecordingTime(0);
 
       recorder.addEventListener("dataavailable", (event) => {
-        if (event.data.size) recordedChunksRef.current.push(event.data);
+        if (event.data.size) chunks.push(event.data);
       });
 
       recorder.addEventListener("stop", async () => {
-        const type = recorder.mimeType || "audio/webm";
-        const blob = new Blob(recordedChunksRef.current, { type });
+        const capturedDuration = Math.max(
+          0,
+          (performance.now() - startedAt) / 1000,
+        );
+        stream.getTracks().forEach((track) => track.stop());
+        microphoneSource?.disconnect();
+        if (recordingSessionRef.current !== sessionId) return;
+        micStreamRef.current = null;
+        recorderRef.current = null;
+        setIsRecording(false);
+        if (failed) {
+          setIsFinalizingRecording(false);
+          return;
+        }
+        const type =
+          chunks.find((chunk) => chunk.type)?.type ||
+          recorder.mimeType ||
+          mimeType;
+        const blob = type ? new Blob(chunks, { type }) : new Blob(chunks);
+        if (blob.size < 128) {
+          setIsFinalizingRecording(false);
+          setError(
+            "The browser created an empty recording. Check that the microphone is active, then try again—or upload an audio file.",
+          );
+          setSourceName(previousSourceName);
+          setSourceKind(previousSourceKind);
+          return;
+        }
         const url = URL.createObjectURL(blob);
-        await applyMediaUrl(url, "Fresh recording", "recording");
+        await applyMediaUrl(
+          url,
+          "Fresh recording",
+          "recording",
+          capturedDuration,
+        );
+        setIsFinalizingRecording(false);
+        setExportNotice("Recording ready. Press play to review it.");
       });
 
-      recorder.start(250);
+      recorder.addEventListener("error", () => {
+        failed = true;
+        stream.getTracks().forEach((track) => track.stop());
+        microphoneSource?.disconnect();
+        if (recordingSessionRef.current !== sessionId) return;
+        micStreamRef.current = null;
+        recorderRef.current = null;
+        setIsRecording(false);
+        setIsFinalizingRecording(false);
+        setError(
+          "Recording stopped unexpectedly. Your transcript and visual settings are still here, so you can try again.",
+        );
+        setSourceName(previousSourceName);
+        setSourceKind(previousSourceKind);
+      });
+
+      recorder.start();
       setSourceKind("recording");
       setSourceName("Recording live");
       setIsRecording(true);
     } catch (recordingError) {
+      if (microphoneRequestRef.current !== microphoneRequestId) return;
+      const errorName =
+        recordingError instanceof DOMException ? recordingError.name : "";
       const message =
-        recordingError instanceof DOMException &&
-        recordingError.name === "NotAllowedError"
-          ? "Microphone access was declined. You can still upload an audio file."
-          : "I couldn’t start the microphone. Check your input device and try again.";
+        errorName === "NotAllowedError" || errorName === "SecurityError"
+          ? "Microphone access is blocked in this browser view. Allow microphone access, or open the studio in a new tab and try again."
+          : errorName === "NotFoundError"
+            ? "No microphone was found. Connect an input device, or upload an audio file."
+            : errorName === "NotReadableError" || errorName === "AbortError"
+              ? "The microphone is busy or unavailable. Close other apps using it, then try again."
+              : "I couldn’t start the microphone. Check your input device and try again.";
       setError(message);
+      setShowMicrophoneHelp(
+        errorName === "NotAllowedError" || errorName === "SecurityError",
+      );
+      micStreamRef.current?.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
+      recorderRef.current = null;
+      setIsRecording(false);
+      setIsFinalizingRecording(false);
     } finally {
-      setIsRequestingMic(false);
+      if (microphoneRequestRef.current === microphoneRequestId) {
+        if (microphoneWaitTimerRef.current !== null) {
+          window.clearTimeout(microphoneWaitTimerRef.current);
+          microphoneWaitTimerRef.current = null;
+        }
+        setIsRequestingMic(false);
+      }
     }
-  }, [applyMediaUrl, ensureBaseAudioGraph, stopPlayback]);
+  }, [
+    applyMediaUrl,
+    ensureBaseAudioGraph,
+    sourceKind,
+    sourceName,
+    stopPlayback,
+  ]);
 
   const handleFile = useCallback(
     async (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       if (!file) return;
+      microphoneRequestRef.current += 1;
+      if (microphoneWaitTimerRef.current !== null) {
+        window.clearTimeout(microphoneWaitTimerRef.current);
+        microphoneWaitTimerRef.current = null;
+      }
+      setIsRequestingMic(false);
       setError(null);
+      setShowMicrophoneHelp(false);
       const url = URL.createObjectURL(file);
       await applyMediaUrl(url, file.name, "upload");
       event.target.value = "";
@@ -328,6 +497,8 @@ export function VoiceStudio() {
     }
 
     setError(null);
+    setShowMicrophoneHelp(false);
+    setIsFinalizingRecording(false);
     try {
       await ensurePlaybackGraph();
       if (audio.ended) audio.currentTime = 0;
@@ -338,6 +509,12 @@ export function VoiceStudio() {
   }, [ensurePlaybackGraph, exportState, mediaUrl]);
 
   const resetMedia = useCallback(async () => {
+    microphoneRequestRef.current += 1;
+    if (microphoneWaitTimerRef.current !== null) {
+      window.clearTimeout(microphoneWaitTimerRef.current);
+      microphoneWaitTimerRef.current = null;
+    }
+    recordingSessionRef.current += 1;
     stopRecording();
     stopPlayback();
     if (previousMediaUrlRef.current) {
@@ -351,6 +528,9 @@ export function VoiceStudio() {
     setCurrentTime(0);
     setRecordingTime(0);
     setError(null);
+    setShowMicrophoneHelp(false);
+    setIsRequestingMic(false);
+    setIsFinalizingRecording(false);
     setExportState("idle");
     setExportNotice(null);
   }, [stopPlayback, stopRecording]);
@@ -570,6 +750,11 @@ export function VoiceStudio() {
 
   useEffect(() => {
     return () => {
+      microphoneRequestRef.current += 1;
+      if (microphoneWaitTimerRef.current !== null) {
+        window.clearTimeout(microphoneWaitTimerRef.current);
+      }
+      recordingSessionRef.current += 1;
       micStreamRef.current?.getTracks().forEach((track) => track.stop());
       if (previousMediaUrlRef.current) {
         URL.revokeObjectURL(previousMediaUrlRef.current);
@@ -652,7 +837,12 @@ export function VoiceStudio() {
               className="transport-play"
               type="button"
               onClick={togglePlayback}
-              disabled={!mediaUrl || isRecording || exportState === "recording"}
+              disabled={
+                !mediaUrl ||
+                isRecording ||
+                isFinalizingRecording ||
+                exportState === "recording"
+              }
               aria-label={isPlaying ? "Pause audio" : "Play audio"}
             >
               {isPlaying ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}
@@ -667,7 +857,13 @@ export function VoiceStudio() {
                 max={displayDuration || 0}
                 step="0.01"
                 value={Math.min(displayTime, displayDuration || 0)}
-                disabled={!mediaUrl || !displayDuration || isRecording || exportState === "recording"}
+                disabled={
+                  !mediaUrl ||
+                  !displayDuration ||
+                  isRecording ||
+                  isFinalizingRecording ||
+                  exportState === "recording"
+                }
                 onChange={(event) => {
                   const audio = audioRef.current;
                   if (!audio) return;
@@ -699,7 +895,7 @@ export function VoiceStudio() {
           <section className="control-section source-section" aria-labelledby="source-heading">
             <div className="section-heading">
               <h2 id="source-heading">Start with audio</h2>
-              {mediaUrl && (
+              {mediaUrl && !isRecording && !isFinalizingRecording && (
                 <button className="text-button" type="button" onClick={resetMedia}>
                   <RotateCcw size={13} /> Reset
                 </button>
@@ -711,7 +907,11 @@ export function VoiceStudio() {
                 className={`record-button ${isRecording ? "is-recording" : ""}`}
                 type="button"
                 onClick={isRecording ? stopRecording : startRecording}
-                disabled={isRequestingMic || exportState === "recording"}
+                disabled={
+                  isRequestingMic ||
+                  isFinalizingRecording ||
+                  exportState === "recording"
+                }
               >
                 <span className="action-icon">
                   {isRecording ? <CircleStop size={20} /> : <Mic size={20} />}
@@ -720,11 +920,19 @@ export function VoiceStudio() {
                   <strong>
                     {isRequestingMic
                       ? "Opening mic…"
+                      : isFinalizingRecording
+                        ? "Preparing clip…"
                       : isRecording
                         ? "Stop recording"
-                        : "Record live"}
+                        : "Start recording"}
                   </strong>
-                  <small>{isRecording ? formatTime(recordingTime) : "Use your microphone"}</small>
+                  <small>
+                    {isFinalizingRecording
+                      ? "Saving the final audio"
+                      : isRecording
+                        ? formatTime(recordingTime)
+                        : "Use your microphone"}
+                  </small>
                 </span>
               </button>
 
@@ -732,7 +940,11 @@ export function VoiceStudio() {
                 className="upload-button"
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isRecording || exportState === "recording"}
+                disabled={
+                  isRecording ||
+                  isFinalizingRecording ||
+                  exportState === "recording"
+                }
               >
                 <span className="action-icon">
                   <Upload size={20} />
@@ -750,6 +962,19 @@ export function VoiceStudio() {
                 onChange={handleFile}
               />
             </div>
+
+            {!mediaUrl && !isRecording && !isFinalizingRecording && (
+              <p className="microphone-hint">
+                Your browser will ask for microphone access. Nothing is uploaded
+                while you record.
+              </p>
+            )}
+
+            {isFinalizingRecording && (
+              <div className="capture-status" role="status">
+                <span aria-hidden="true" /> Preparing your recorded clip…
+              </div>
+            )}
 
             {mediaUrl && !isRecording && (
               <div className="loaded-source" role="status">
@@ -831,7 +1056,24 @@ export function VoiceStudio() {
 
           {error && (
             <div className="inline-message is-error" role="alert">
-              {error}
+              <span>{error}</span>
+              {showMicrophoneHelp && (
+                <a
+                  href="/"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => {
+                    microphoneRequestRef.current += 1;
+                    if (microphoneWaitTimerRef.current !== null) {
+                      window.clearTimeout(microphoneWaitTimerRef.current);
+                      microphoneWaitTimerRef.current = null;
+                    }
+                    setIsRequestingMic(false);
+                  }}
+                >
+                  Open in a new tab
+                </a>
+              )}
             </div>
           )}
           {exportNotice && (
@@ -844,7 +1086,13 @@ export function VoiceStudio() {
             className="export-button"
             type="button"
             onClick={exportVideo}
-            disabled={!mediaUrl || isRecording || exportState === "preparing" || exportState === "recording"}
+            disabled={
+              !mediaUrl ||
+              isRecording ||
+              isFinalizingRecording ||
+              exportState === "preparing" ||
+              exportState === "recording"
+            }
           >
             <span>
               {exportState === "preparing"
@@ -894,7 +1142,12 @@ export function VoiceStudio() {
         ref={audioRef}
         src={mediaUrl ?? undefined}
         preload="metadata"
-        onLoadedMetadata={(event) => setDuration(event.currentTarget.duration || 0)}
+        onLoadedMetadata={(event) => {
+          const audioDuration = event.currentTarget.duration;
+          if (Number.isFinite(audioDuration) && audioDuration > 0) {
+            setDuration(audioDuration);
+          }
+        }}
         onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}

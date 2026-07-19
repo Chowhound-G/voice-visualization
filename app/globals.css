@@ -625,6 +625,34 @@ button:disabled {
   background: rgba(217, 255, 109, 0.22);
 }
 
+.microphone-hint {
+  margin: 9px 2px 0;
+  color: #858077;
+  font-size: 8px;
+  line-height: 1.45;
+}
+
+.capture-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  padding: 10px 12px;
+  border-radius: 3px;
+  background: rgba(115, 87, 255, 0.09);
+  color: #5d49b8;
+  font-size: 9px;
+}
+
+.capture-status > span {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--violet);
+  animation: record-blink 0.8s ease-in-out infinite;
+}
+
 .loaded-source-icon {
   width: 28px;
   height: 28px;
@@ -862,6 +890,18 @@ button:disabled {
   border-radius: 3px;
   font-size: 10px;
   line-height: 1.4;
+}
+
+.inline-message > span {
+  flex: 1;
+}
+
+.inline-message a {
+  flex: 0 0 auto;
+  color: currentColor;
+  font-size: 9px;
+  font-weight: 700;
+  text-underline-offset: 2px;
 }
 
 .inline-message.is-error {
