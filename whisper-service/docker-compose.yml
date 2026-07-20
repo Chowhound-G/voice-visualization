@@ -1,0 +1,56 @@
+services:
+  whisper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: living-transcript-whisper:local
+    restart: unless-stopped
+    environment:
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,https://living-transcript-studio.gguoxingg.chatgpt.site}
+      HF_HOME: /models/huggingface
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MAX_CONCURRENT_TRANSCRIPTIONS: ${MAX_CONCURRENT_TRANSCRIPTIONS:-1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      WHISPER_API_KEY: ${WHISPER_API_KEY:-}
+      WHISPER_BEAM_SIZE: ${WHISPER_BEAM_SIZE:-5}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-float16}
+      WHISPER_CPU_THREADS: ${WHISPER_CPU_THREADS:-0}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cuda}
+      WHISPER_DEVICE_INDEX: ${WHISPER_DEVICE_INDEX:-0}
+      WHISPER_DOWNLOAD_ROOT: ${WHISPER_DOWNLOAD_ROOT:-/models/faster-whisper}
+      WHISPER_LOCAL_FILES_ONLY: ${WHISPER_LOCAL_FILES_ONLY:-false}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_MULTILINGUAL: ${WHISPER_MULTILINGUAL:-true}
+      WHISPER_NUM_WORKERS: ${WHISPER_NUM_WORKERS:-1}
+      WHISPER_TEMP_DIR: /tmp/whisper-service
+      WHISPER_VAD_FILTER: ${WHISPER_VAD_FILTER:-true}
+      WHISPER_VAD_MIN_SILENCE_MS: ${WHISPER_VAD_MIN_SILENCE_MS:-500}
+    ports:
+      - "127.0.0.1:${WHISPER_PORT:-8000}:8000"
+    volumes:
+      - whisper-model-cache:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import json, urllib.request;
+          response = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3);
+          assert response.status == 200 and json.load(response)['status'] == 'ok'
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    stop_grace_period: 30s
+
+volumes:
+  whisper-model-cache:

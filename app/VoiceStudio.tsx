@@ -22,6 +22,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Server,
   Sparkles,
   Upload,
 } from "lucide-react";
@@ -53,51 +54,49 @@ interface TranscriptCue {
   text: string;
 }
 
-interface LocalWhisperChunk {
-  text: string;
-  timestamp: [number, number];
-}
-
-interface LocalWhisperStatusMessage {
-  type: "status";
-  requestId: number;
-  phase: "loading" | "transcribing" | "fallback";
-  message: string;
-  progress?: number;
-  device?: "webgpu" | "wasm";
-}
-
-interface LocalWhisperResultMessage {
-  type: "result";
-  requestId: number;
+interface WhisperServicePayload {
   text: string;
   language?: string;
-  chunks: LocalWhisperChunk[];
   duration: number;
-  device: "webgpu" | "wasm";
+  duration_after_vad?: number;
+  words?: Array<TranscriptWord & { probability?: number }>;
+  model?: string;
+  device?: string;
+  detail?: string;
 }
 
-interface LocalWhisperErrorMessage {
-  type: "error";
-  requestId: number;
-  error: string;
+interface WhisperServiceHealth {
+  status?: string;
+  model?: string;
+  device?: string;
+  compute_type?: string;
+  model_loaded?: boolean;
+  word_timestamps?: boolean;
+  max_upload_mb?: number;
 }
 
-type LocalWhisperMessage =
-  | LocalWhisperStatusMessage
-  | LocalWhisperResultMessage
-  | LocalWhisperErrorMessage;
+type WhisperServiceState = "unknown" | "checking" | "ready" | "offline";
 
 interface TranscriptionProgress {
   message: string;
-  progress: number | null;
-  device: "webgpu" | "wasm" | null;
+  detail: string;
 }
 
 const DEFAULT_TRANSCRIPT =
   "The most powerful stories often begin as nothing more than a voice. Give an idea room to breathe, and people will lean in to hear what comes next.";
 const INVISIBLE_CAPTION = "\u200C";
-const WHISPER_SAMPLE_RATE = 16_000;
+const WHISPER_SERVICE_STORAGE_KEY = "living-transcript-whisper-service";
+const WHISPER_SERVICE_KEY_STORAGE_KEY = "living-transcript-whisper-key";
+const CONFIGURED_WHISPER_SERVICE_URL =
+  process.env.NEXT_PUBLIC_WHISPER_SERVICE_URL?.trim() ||
+  "http://127.0.0.1:8000";
+const DEFAULT_WHISPER_SERVICE_URL = (() => {
+  try {
+    return normalizeWhisperServiceUrl(CONFIGURED_WHISPER_SERVICE_URL);
+  } catch {
+    return "http://127.0.0.1:8000";
+  }
+})();
 
 const ASPECTS: Array<{
   id: AspectRatio;
@@ -257,34 +256,6 @@ function joinTimedWords(words: TranscriptWord[]) {
   }, "");
 }
 
-function wordsFromWhisperChunks(chunks: LocalWhisperChunk[]) {
-  return chunks.flatMap((chunk) => {
-    const [start, end] = chunk.timestamp;
-    if (
-      !chunk.text.trim() ||
-      !Number.isFinite(start) ||
-      !Number.isFinite(end) ||
-      end < start
-    ) {
-      return [];
-    }
-
-    return [{ word: chunk.text, start, end }];
-  });
-}
-
-function buildBlankCues(durationHint: number): TranscriptCue[] {
-  const duration = Math.max(4, durationHint || 12);
-  const cueCount = Math.min(24, Math.max(1, Math.ceil(duration / 4)));
-
-  return Array.from({ length: cueCount }, (_, index) => ({
-    id: `manual-${index}`,
-    start: (duration * index) / cueCount,
-    end: (duration * (index + 1)) / cueCount,
-    text: "",
-  }));
-}
-
 function captionAtTime(cues: TranscriptCue[], time: number) {
   return (
     cues.find((cue) => time >= cue.start - 0.04 && time <= cue.end + 0.1)
@@ -307,42 +278,41 @@ function audioExtensionForType(type: string) {
   return "webm";
 }
 
-async function decodeAudioForWhisper(file: File) {
-  const AudioContextClass =
-    window.AudioContext ||
-    (window as typeof window & { webkitAudioContext?: typeof AudioContext })
-      .webkitAudioContext;
-  if (!AudioContextClass) {
-    throw new Error("Audio decoding is not supported in this browser.");
+function normalizeWhisperServiceUrl(value: string) {
+  const url = new URL(value.trim());
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("Use an http:// or https:// service address.");
   }
-
-  const decodingContext = new AudioContextClass();
-  let decoded: AudioBuffer;
-  try {
-    decoded = await decodingContext.decodeAudioData(await file.arrayBuffer());
-  } finally {
-    await decodingContext.close().catch(() => undefined);
+  if (url.username || url.password) {
+    throw new Error("Do not put credentials inside the service address.");
   }
+  if (url.search || url.hash) {
+    throw new Error("The service address cannot contain a query or fragment.");
+  }
+  url.pathname = url.pathname.replace(/\/$/, "");
+  return url.toString().replace(/\/$/, "");
+}
 
-  const frameCount = Math.max(
-    1,
-    Math.ceil(decoded.duration * WHISPER_SAMPLE_RATE),
+function isLoopbackService(url: URL) {
+  return (
+    url.hostname === "localhost" ||
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "[::1]"
   );
-  const resamplingContext = new OfflineAudioContext(
-    1,
-    frameCount,
-    WHISPER_SAMPLE_RATE,
-  );
-  const source = resamplingContext.createBufferSource();
-  source.buffer = decoded;
-  source.connect(resamplingContext.destination);
-  source.start();
-  const rendered = await resamplingContext.startRendering();
+}
 
-  return {
-    audio: new Float32Array(rendered.getChannelData(0)),
-    duration: rendered.duration,
-  };
+function whisperServiceFetch(url: string, init?: RequestInit) {
+  const serviceUrl = new URL(url);
+  const requestInit = {
+    ...init,
+    mode: "cors",
+    credentials: "omit",
+    ...(isLoopbackService(serviceUrl)
+      ? { targetAddressSpace: "loopback" as const }
+      : {}),
+  } as RequestInit;
+
+  return fetch(serviceUrl, requestInit);
 }
 
 function getSupportedAudioMimeType() {
@@ -396,10 +366,29 @@ export function VoiceStudio() {
   >(null);
   const [transcriptionProgress, setTranscriptionProgress] =
     useState<TranscriptionProgress>({
-      message: "Preparing local Whisper",
-      progress: null,
-      device: null,
+      message: "Preparing GPU transcription",
+      detail: "Waiting for audio",
     });
+  const [transcriptionBackend, setTranscriptionBackend] = useState<string | null>(
+    null,
+  );
+  const [whisperServiceUrl, setWhisperServiceUrl] = useState(
+    DEFAULT_WHISPER_SERVICE_URL,
+  );
+  const [whisperServiceDraft, setWhisperServiceDraft] = useState(
+    DEFAULT_WHISPER_SERVICE_URL,
+  );
+  const [whisperServiceApiKey, setWhisperServiceApiKey] = useState("");
+  const [whisperServiceApiKeyDraft, setWhisperServiceApiKeyDraft] =
+    useState("");
+  const [whisperServiceState, setWhisperServiceState] =
+    useState<WhisperServiceState>("unknown");
+  const [whisperServiceHealth, setWhisperServiceHealth] =
+    useState<WhisperServiceHealth | null>(null);
+  const [whisperServiceMessage, setWhisperServiceMessage] = useState(
+    "Not checked yet",
+  );
+  const [showWhisperService, setShowWhisperService] = useState(false);
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [sourceName, setSourceName] = useState("Sample thought");
@@ -431,9 +420,7 @@ export function VoiceStudio() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const sourceFileRef = useRef<File | null>(null);
   const transcriptionRequestRef = useRef(0);
-  const transcriptionWorkerRef = useRef<Worker | null>(null);
-  const transcriptionBusyRef = useRef(false);
-  const transcriptionCancelRef = useRef<(() => void) | null>(null);
+  const transcriptionAbortRef = useRef<AbortController | null>(null);
   const microphoneRequestRef = useRef(0);
   const microphoneWaitTimerRef = useRef<number | null>(null);
   const recordingSessionRef = useRef(0);
@@ -545,118 +532,177 @@ export function VoiceStudio() {
     [stopPlayback],
   );
 
+  useEffect(() => {
+    const restoreSettings = window.setTimeout(() => {
+      const storedServiceUrl = window.localStorage.getItem(
+        WHISPER_SERVICE_STORAGE_KEY,
+      );
+      if (storedServiceUrl) {
+        try {
+          const normalized = normalizeWhisperServiceUrl(storedServiceUrl);
+          setWhisperServiceUrl(normalized);
+          setWhisperServiceDraft(normalized);
+        } catch {
+          window.localStorage.removeItem(WHISPER_SERVICE_STORAGE_KEY);
+        }
+      }
+
+      const sessionKey = window.sessionStorage.getItem(
+        WHISPER_SERVICE_KEY_STORAGE_KEY,
+      );
+      if (sessionKey) {
+        setWhisperServiceApiKey(sessionKey);
+        setWhisperServiceApiKeyDraft(sessionKey);
+      }
+    }, 0);
+
+    return () => window.clearTimeout(restoreSettings);
+  }, []);
+
+  const checkWhisperService = useCallback(
+    async (candidateUrl = whisperServiceUrl) => {
+      let endpoint: string;
+      try {
+        endpoint = normalizeWhisperServiceUrl(candidateUrl);
+        const parsed = new URL(endpoint);
+        if (
+          window.location.protocol === "https:" &&
+          parsed.protocol === "http:" &&
+          !isLoopbackService(parsed)
+        ) {
+          throw new Error("Remote GPU services need an HTTPS address.");
+        }
+      } catch (serviceError) {
+        setWhisperServiceState("offline");
+        setWhisperServiceHealth(null);
+        setWhisperServiceMessage(
+          serviceError instanceof Error
+            ? serviceError.message
+            : "Enter a valid service address.",
+        );
+        return false;
+      }
+
+      setWhisperServiceState("checking");
+      setWhisperServiceMessage("Checking the Python service…");
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 7_000);
+
+      try {
+        const response = await whisperServiceFetch(`${endpoint}/health`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`Health check failed (${response.status}).`);
+        const health = (await response.json()) as WhisperServiceHealth;
+        if (health.status !== "ok") {
+          throw new Error("The service responded, but it is not ready.");
+        }
+        if (health.word_timestamps !== true) {
+          throw new Error("This service does not provide word-timed captions.");
+        }
+
+        setWhisperServiceState("ready");
+        setWhisperServiceHealth(health);
+        setWhisperServiceMessage(
+          `${(health.device ?? "GPU").toUpperCase()} · ${health.model ?? "Whisper"}${health.model_loaded ? " loaded" : " ready"}`,
+        );
+        return true;
+      } catch {
+        setWhisperServiceState("offline");
+        setWhisperServiceHealth(null);
+        setWhisperServiceMessage(
+          "Could not reach the service. Start Docker or check the address.",
+        );
+        return false;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    },
+    [whisperServiceUrl],
+  );
+
+  const saveWhisperService = useCallback(async () => {
+    try {
+      const normalized = normalizeWhisperServiceUrl(whisperServiceDraft);
+      setWhisperServiceUrl(normalized);
+      setWhisperServiceDraft(normalized);
+      setWhisperServiceApiKey(whisperServiceApiKeyDraft.trim());
+      window.localStorage.setItem(WHISPER_SERVICE_STORAGE_KEY, normalized);
+      if (whisperServiceApiKeyDraft.trim()) {
+        window.sessionStorage.setItem(
+          WHISPER_SERVICE_KEY_STORAGE_KEY,
+          whisperServiceApiKeyDraft.trim(),
+        );
+      } else {
+        window.sessionStorage.removeItem(WHISPER_SERVICE_KEY_STORAGE_KEY);
+      }
+      await checkWhisperService(normalized);
+    } catch (serviceError) {
+      setWhisperServiceState("offline");
+      setWhisperServiceMessage(
+        serviceError instanceof Error
+          ? serviceError.message
+          : "Enter a valid service address.",
+      );
+    }
+  }, [checkWhisperService, whisperServiceApiKeyDraft, whisperServiceDraft]);
+
   const transcribeAudio = useCallback(async (file: File) => {
     sourceFileRef.current = file;
     const requestId = transcriptionRequestRef.current + 1;
     transcriptionRequestRef.current = requestId;
-
-    transcriptionCancelRef.current?.();
-    transcriptionCancelRef.current = null;
-    if (transcriptionBusyRef.current) {
-      transcriptionWorkerRef.current?.terminate();
-      transcriptionWorkerRef.current = null;
-    }
-    transcriptionBusyRef.current = true;
+    transcriptionAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcriptionAbortRef.current = controller;
 
     setTranscriptCues([]);
     setTranscriptionLanguage(null);
+    setTranscriptionBackend(null);
     setTranscriptionError(null);
     setTranscriptionProgress({
-      message: "Decoding audio on this device",
-      progress: null,
-      device: null,
+      message: "Sending audio to your Whisper service",
+      detail: new URL(whisperServiceUrl).host,
     });
     setIsEditingTranscript(false);
     setExportNotice(null);
     setTranscriptionState("transcribing");
-
-    let stage: "decoding" | "model" = "decoding";
-    let activeWorker: Worker | null = null;
+    setWhisperServiceState("checking");
+    setWhisperServiceMessage("Transcribing on the Python service…");
 
     try {
-      const decoded = await decodeAudioForWhisper(file);
-      if (transcriptionRequestRef.current !== requestId) return;
-
-      if (decoded.duration < 0.2) {
-        throw new Error("The audio clip is empty or too short to transcribe.");
-      }
-
-      setDuration(decoded.duration);
-      setTranscriptionProgress({
-        message: "Starting local Whisper",
-        progress: null,
-        device: null,
-      });
-      stage = "model";
-
-      activeWorker = transcriptionWorkerRef.current;
-      if (!activeWorker) {
-        activeWorker = new Worker(
-          new URL("./lib/local-whisper.worker.ts", import.meta.url),
-          { type: "module" },
-        );
-        transcriptionWorkerRef.current = activeWorker;
-      }
-
-      const result = await new Promise<LocalWhisperResultMessage>(
-        (resolve, reject) => {
-          let cancelRequest: (() => void) | null = null;
-          const handleMessage = (event: MessageEvent<LocalWhisperMessage>) => {
-            const message = event.data;
-            if (message.requestId !== requestId) return;
-
-            if (message.type === "status") {
-              const progress =
-                typeof message.progress === "number"
-                  ? Math.max(0, Math.min(100, message.progress))
-                  : null;
-              setTranscriptionProgress({
-                message: message.message,
-                progress,
-                device: message.device ?? null,
-              });
-              return;
-            }
-
-            cleanup();
-            if (message.type === "result") resolve(message);
-            else reject(new Error(message.error));
-          };
-          const handleError = (event: ErrorEvent) => {
-            cleanup();
-            reject(new Error(event.message || "The local Whisper worker stopped."));
-          };
-          const cleanup = () => {
-            activeWorker?.removeEventListener("message", handleMessage);
-            activeWorker?.removeEventListener("error", handleError);
-            if (transcriptionCancelRef.current === cancelRequest) {
-              transcriptionCancelRef.current = null;
-            }
-          };
-
-          cancelRequest = () => {
-            cleanup();
-            reject(new DOMException("Local transcription cancelled.", "AbortError"));
-          };
-          transcriptionCancelRef.current = cancelRequest;
-
-          activeWorker?.addEventListener("message", handleMessage);
-          activeWorker?.addEventListener("error", handleError);
-          activeWorker?.postMessage(
-            {
-              type: "transcribe",
-              requestId,
-              audio: decoded.audio,
-              duration: decoded.duration,
-            },
-            [decoded.audio.buffer],
-          );
+      const formData = new FormData();
+      formData.append("file", file, file.name);
+      const response = await whisperServiceFetch(
+        `${whisperServiceUrl}/transcribe`,
+        {
+          method: "POST",
+          body: formData,
+          headers: whisperServiceApiKey
+            ? { Authorization: `Bearer ${whisperServiceApiKey}` }
+            : undefined,
+          signal: controller.signal,
         },
       );
+      const result = (await response
+        .json()
+        .catch(() => ({}))) as WhisperServicePayload;
 
       if (transcriptionRequestRef.current !== requestId) return;
+      if (!response.ok) {
+        setTranscriptionState("error");
+        setWhisperServiceState("offline");
+        setWhisperServiceMessage(
+          result.detail || `The service returned ${response.status}.`,
+        );
+        setTranscriptionError(
+          result.detail ||
+            "The GPU service could not transcribe this audio. Check the service and try again.",
+        );
+        return;
+      }
+
       const cues = buildTimedCues(
-        wordsFromWhisperChunks(result.chunks),
+        result.words,
         result.text,
         result.duration,
       );
@@ -670,46 +716,52 @@ export function VoiceStudio() {
 
       setTranscriptCues(cues);
       setTranscriptionLanguage(result.language ?? null);
+      setTranscriptionBackend(
+        [result.device, result.model].filter(Boolean).join(" · ") ||
+          "Python Whisper",
+      );
       setDuration(result.duration);
       setTranscriptionProgress({
-        message: "Local transcription complete",
-        progress: 100,
-        device: result.device,
+        message: "GPU transcription complete",
+        detail: [result.device, result.model].filter(Boolean).join(" · "),
       });
+      setWhisperServiceState("ready");
+      setWhisperServiceHealth((current) => ({
+        ...current,
+        status: "ok",
+        model: result.model ?? current?.model,
+        device: result.device ?? current?.device,
+        model_loaded: true,
+      }));
+      setWhisperServiceMessage(
+        `${(result.device ?? "GPU").toUpperCase()} · ${result.model ?? "Whisper"} loaded`,
+      );
       setTranscriptionState("ready");
       setExportNotice(
-        "Timed captions are synced. Your audio was transcribed on this device.",
+        "Timed captions are synced from your private Whisper service.",
       );
     } catch (transcriptionFailure) {
-      if (transcriptionRequestRef.current !== requestId) return;
       if (
         transcriptionFailure instanceof DOMException &&
         transcriptionFailure.name === "AbortError"
       ) {
         return;
       }
-      if (
-        activeWorker &&
-        transcriptionWorkerRef.current === activeWorker
-      ) {
-        activeWorker.terminate();
-        transcriptionWorkerRef.current = null;
-      }
+      if (transcriptionRequestRef.current !== requestId) return;
       setTranscriptionState("error");
-      setTranscriptionError(
-        stage === "decoding"
-          ? "This browser could not decode the audio. Try MP3, WAV, M4A, or WebM."
-          : "Local Whisper could not finish. On the first run, stay online while the model downloads, then try again.",
+      setWhisperServiceState("offline");
+      setWhisperServiceMessage(
+        "Could not reach the service. Start Docker or check the address.",
       );
-      if (transcriptionFailure instanceof Error) {
-        console.error("Local Whisper transcription failed:", transcriptionFailure);
-      }
+      setTranscriptionError(
+        "The Python Whisper service is unreachable. Start the GPU service, then try transcription again.",
+      );
     } finally {
       if (transcriptionRequestRef.current === requestId) {
-        transcriptionBusyRef.current = false;
+        transcriptionAbortRef.current = null;
       }
     }
-  }, []);
+  }, [whisperServiceApiKey, whisperServiceUrl]);
 
   const stopRecording = useCallback(() => {
     const recorder = recorderRef.current;
@@ -794,18 +846,14 @@ export function VoiceStudio() {
       setShowMicrophoneHelp(false);
       micStreamRef.current = stream;
       transcriptionRequestRef.current += 1;
-      transcriptionCancelRef.current?.();
-      transcriptionCancelRef.current = null;
-      if (transcriptionBusyRef.current) {
-        transcriptionWorkerRef.current?.terminate();
-        transcriptionWorkerRef.current = null;
-        transcriptionBusyRef.current = false;
-      }
+      transcriptionAbortRef.current?.abort();
+      transcriptionAbortRef.current = null;
       sourceFileRef.current = null;
       setTranscriptCues([]);
       setTranscriptionState("idle");
       setTranscriptionError(null);
       setTranscriptionLanguage(null);
+      setTranscriptionBackend(null);
       setIsEditingTranscript(false);
 
       const mimeType = getSupportedAudioMimeType();
@@ -986,11 +1034,8 @@ export function VoiceStudio() {
 
   const resetMedia = useCallback(async () => {
     transcriptionRequestRef.current += 1;
-    transcriptionCancelRef.current?.();
-    transcriptionCancelRef.current = null;
-    transcriptionWorkerRef.current?.terminate();
-    transcriptionWorkerRef.current = null;
-    transcriptionBusyRef.current = false;
+    transcriptionAbortRef.current?.abort();
+    transcriptionAbortRef.current = null;
     sourceFileRef.current = null;
     microphoneRequestRef.current += 1;
     if (microphoneWaitTimerRef.current !== null) {
@@ -1016,10 +1061,10 @@ export function VoiceStudio() {
     setTranscriptionState("idle");
     setTranscriptionError(null);
     setTranscriptionLanguage(null);
+    setTranscriptionBackend(null);
     setTranscriptionProgress({
-      message: "Preparing local Whisper",
-      progress: null,
-      device: null,
+      message: "Preparing GPU transcription",
+      detail: "Waiting for audio",
     });
     setIsEditingTranscript(false);
     setIsRequestingMic(false);
@@ -1047,17 +1092,6 @@ export function VoiceStudio() {
     const file = sourceFileRef.current;
     if (file) void transcribeAudio(file);
   }, [transcribeAudio]);
-
-  const createManualCueTrack = useCallback(() => {
-    setTranscriptCues(buildBlankCues(duration));
-    setTranscriptionState("ready");
-    setTranscriptionError(null);
-    setTranscriptionLanguage(null);
-    setIsEditingTranscript(true);
-    setExportNotice(
-      "A manual cue track is ready. Add corrections without changing its timing.",
-    );
-  }, [duration]);
 
   const exportVideo = useCallback(async () => {
     const audio = audioRef.current;
@@ -1282,11 +1316,8 @@ export function VoiceStudio() {
   useEffect(() => {
     return () => {
       transcriptionRequestRef.current += 1;
-      transcriptionCancelRef.current?.();
-      transcriptionCancelRef.current = null;
-      transcriptionWorkerRef.current?.terminate();
-      transcriptionWorkerRef.current = null;
-      transcriptionBusyRef.current = false;
+      transcriptionAbortRef.current?.abort();
+      transcriptionAbortRef.current = null;
       microphoneRequestRef.current += 1;
       if (microphoneWaitTimerRef.current !== null) {
         window.clearTimeout(microphoneWaitTimerRef.current);
@@ -1305,12 +1336,17 @@ export function VoiceStudio() {
   const playbackProgress = displayDuration
     ? Math.min(100, (displayTime / displayDuration) * 100)
     : 0;
-  const localTranscriptionDeviceLabel =
-    transcriptionProgress.device === "webgpu"
-      ? "WebGPU"
-      : transcriptionProgress.device === "wasm"
-        ? "WASM"
-        : "browser";
+  const whisperServiceParsedUrl = new URL(whisperServiceUrl);
+  const whisperServiceHost = whisperServiceParsedUrl.host;
+  const whisperServiceIsLoopback = isLoopbackService(whisperServiceParsedUrl);
+  const whisperServiceStatusLabel =
+    whisperServiceState === "ready"
+      ? "Connected"
+      : whisperServiceState === "checking"
+        ? "Checking…"
+        : whisperServiceState === "offline"
+          ? "Offline"
+          : "Configure";
 
   return (
     <main className="studio-shell">
@@ -1445,6 +1481,93 @@ export function VoiceStudio() {
               )}
             </div>
 
+            <div
+              className={`whisper-service-card is-${whisperServiceState}`}
+            >
+              <button
+                className="whisper-service-summary"
+                type="button"
+                onClick={() => setShowWhisperService((current) => !current)}
+                aria-expanded={showWhisperService}
+              >
+                <span className="whisper-service-icon" aria-hidden="true">
+                  <Server size={15} />
+                </span>
+                <span>
+                  <strong>Python GPU Whisper</strong>
+                  <small>
+                    {whisperServiceState === "ready"
+                      ? `${whisperServiceMessage}${whisperServiceHealth?.compute_type ? ` · ${whisperServiceHealth.compute_type}` : ""}`
+                      : whisperServiceHost}
+                  </small>
+                </span>
+                <span className="whisper-service-state">
+                  <i aria-hidden="true" /> {whisperServiceStatusLabel}
+                </span>
+              </button>
+
+              {showWhisperService && (
+                <form
+                  className="whisper-service-settings"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void saveWhisperService();
+                  }}
+                >
+                  <label htmlFor="whisper-service-url">Service address</label>
+                  <div>
+                    <input
+                      id="whisper-service-url"
+                      type="url"
+                      inputMode="url"
+                      value={whisperServiceDraft}
+                      onChange={(event) =>
+                        setWhisperServiceDraft(event.target.value)
+                      }
+                      placeholder="http://127.0.0.1:8000"
+                      spellCheck={false}
+                      disabled={transcriptionState === "transcribing"}
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        whisperServiceState === "checking" ||
+                        transcriptionState === "transcribing"
+                      }
+                    >
+                      {whisperServiceState === "checking"
+                        ? "Checking…"
+                        : "Connect"}
+                    </button>
+                  </div>
+                  <label htmlFor="whisper-service-key">
+                    Private access key <span>(optional)</span>
+                  </label>
+                  <input
+                    id="whisper-service-key"
+                    type="password"
+                    value={whisperServiceApiKeyDraft}
+                    onChange={(event) =>
+                      setWhisperServiceApiKeyDraft(event.target.value)
+                    }
+                    placeholder="Leave blank for a localhost service"
+                    autoComplete="off"
+                    disabled={transcriptionState === "transcribing"}
+                  />
+                  <p>{whisperServiceMessage}</p>
+                  <small>
+                    Use localhost for Docker on this computer, or an HTTPS URL
+                    for a remote GPU server. Localhost works best in a separate
+                    browser tab. Audio goes only to this address
+                    {whisperServiceHealth?.max_upload_mb
+                      ? ` (up to ${whisperServiceHealth.max_upload_mb} MB)`
+                      : ""}
+                    .
+                  </small>
+                </form>
+              )}
+            </div>
+
             <div className="source-actions">
               <button
                 className={`record-button ${isRecording ? "is-recording" : ""}`}
@@ -1508,8 +1631,9 @@ export function VoiceStudio() {
 
             {!mediaUrl && !isRecording && !isFinalizingRecording && (
               <p className="microphone-hint">
-                Your browser will ask for microphone access. Recording and
-                transcription stay on this device.
+                Your browser will ask for microphone access. Audio is sent only
+                to {whisperServiceIsLoopback ? "Whisper on this computer" : whisperServiceHost},
+                never to OpenAI.
               </p>
             )}
 
@@ -1528,7 +1652,7 @@ export function VoiceStudio() {
                   <strong>{sourceName}</strong>
                   <small>
                     {transcriptionState === "transcribing"
-                      ? "Running local Whisper…"
+                      ? "Transcribing on your GPU…"
                       : duration
                         ? formatTime(duration)
                         : "Reading audio…"}
@@ -1614,9 +1738,8 @@ export function VoiceStudio() {
                 <div>
                   <strong>Captions arrive with your audio</strong>
                   <p>
-                    Upload or record first. Local Whisper creates word-timed
-                    cues without uploading your audio. The first run downloads
-                    the model; later runs use the browser cache.
+                    Upload or record first. Your Python Whisper service returns
+                    word-timed cues automatically; nothing is sent to OpenAI.
                   </p>
                 </div>
               </div>
@@ -1637,22 +1760,9 @@ export function VoiceStudio() {
                 <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
                 <div>
                   <strong>{transcriptionProgress.message}</strong>
-                  <p>
-                    {transcriptionProgress.progress !== null
-                      ? `${Math.round(transcriptionProgress.progress)}% · `
-                      : ""}
-                    Local {localTranscriptionDeviceLabel} · audio stays on this
-                    device
-                  </p>
-                  <span
-                    className={`local-model-progress ${transcriptionProgress.progress === null ? "is-indeterminate" : ""}`}
-                    aria-hidden="true"
-                  >
-                    <i
-                      style={{
-                        width: `${transcriptionProgress.progress ?? 36}%`,
-                      }}
-                    />
+                  <p>{transcriptionProgress.detail}</p>
+                  <span className="local-model-progress is-indeterminate" aria-hidden="true">
+                    <i />
                   </span>
                 </div>
               </div>
@@ -1664,7 +1774,7 @@ export function VoiceStudio() {
                     <AudioLines size={17} />
                   </span>
                   <div>
-                    <strong>Local Whisper needs another pass</strong>
+                    <strong>GPU Whisper service needs attention</strong>
                     <p>{transcriptionError}</p>
                     {mediaUrl && (
                       <div className="transcript-fallback-actions">
@@ -1678,9 +1788,12 @@ export function VoiceStudio() {
                         <button
                           className="text-button transcript-retry"
                           type="button"
-                          onClick={createManualCueTrack}
+                          onClick={() => {
+                            setShowWhisperService(true);
+                            void checkWhisperService();
+                          }}
                         >
-                          <Pencil size={12} /> Create manual cue track
+                          <Server size={12} /> Check service
                         </button>
                       </div>
                     )}
@@ -1694,8 +1807,8 @@ export function VoiceStudio() {
                 <div className="transcript-processing" role="status">
                   <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
                   <div>
-                    <strong>Preparing audio locally</strong>
-                    <p>The local Whisper worker will begin in a moment.</p>
+                    <strong>Preparing audio for the GPU</strong>
+                    <p>Your Python service will begin in a moment.</p>
                   </div>
                 </div>
               )}
@@ -1751,7 +1864,7 @@ export function VoiceStudio() {
                     {transcriptionLanguage
                       ? ` · ${transcriptionLanguage.toUpperCase()}`
                       : ""}
-                    {` · Local ${localTranscriptionDeviceLabel}`}
+                    {transcriptionBackend ? ` · ${transcriptionBackend}` : ""}
                   </span>
                   <button
                     className="text-button"

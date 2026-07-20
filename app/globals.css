@@ -536,6 +536,166 @@ button:disabled {
   color: var(--ink);
 }
 
+.whisper-service-card {
+  overflow: hidden;
+  margin: -2px 0 10px;
+  border: 1px solid rgba(25, 24, 21, 0.1);
+  border-radius: 3px;
+  background: rgba(255, 253, 248, 0.58);
+}
+
+.whisper-service-summary {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+
+.whisper-service-summary:hover {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.whisper-service-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(115, 87, 255, 0.1);
+  color: var(--violet);
+}
+
+.whisper-service-summary > span:nth-child(2) {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.whisper-service-summary strong {
+  font-size: 9.5px;
+}
+
+.whisper-service-summary small {
+  overflow: hidden;
+  color: #817b72;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 7.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.whisper-service-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #817b72;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 7.5px;
+}
+
+.whisper-service-state i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a6a097;
+}
+
+.whisper-service-card.is-ready .whisper-service-state i {
+  background: #65a955;
+  box-shadow: 0 0 0 3px rgba(101, 169, 85, 0.12);
+}
+
+.whisper-service-card.is-checking .whisper-service-state i {
+  background: var(--violet);
+  animation: record-blink 0.8s ease-in-out infinite;
+}
+
+.whisper-service-card.is-offline .whisper-service-state i {
+  background: var(--orange);
+}
+
+.whisper-service-settings {
+  padding: 10px;
+  border-top: 1px solid rgba(25, 24, 21, 0.08);
+  background: rgba(115, 87, 255, 0.035);
+}
+
+.whisper-service-settings label {
+  display: block;
+  margin-bottom: 6px;
+  color: #746e65;
+  font-size: 8px;
+  font-weight: 650;
+}
+
+.whisper-service-settings label span {
+  color: #9a9389;
+  font-weight: 500;
+}
+
+.whisper-service-settings > div + label {
+  margin-top: 9px;
+}
+
+.whisper-service-settings > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.whisper-service-settings input {
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid rgba(25, 24, 21, 0.14);
+  border-radius: 2px;
+  outline: 0;
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--ink);
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 8px;
+}
+
+.whisper-service-settings > input {
+  width: 100%;
+}
+
+.whisper-service-settings input:focus {
+  border-color: rgba(115, 87, 255, 0.55);
+  box-shadow: 0 0 0 2px rgba(115, 87, 255, 0.08);
+}
+
+.whisper-service-settings button {
+  padding: 0 11px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--ink);
+  color: var(--white);
+  cursor: pointer;
+  font-size: 8px;
+}
+
+.whisper-service-settings p,
+.whisper-service-settings > small {
+  display: block;
+  margin: 7px 0 0;
+  color: #777168;
+  font-size: 7.5px;
+  line-height: 1.45;
+}
+
+.whisper-service-settings > small {
+  color: #928b81;
+}
+
 .source-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -945,6 +1105,7 @@ button:disabled {
 }
 
 .local-model-progress i {
+  width: 36%;
   height: 100%;
   display: block;
   border-radius: inherit;

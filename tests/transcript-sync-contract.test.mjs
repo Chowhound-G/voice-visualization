@@ -103,10 +103,15 @@ test("TC-TRX-002 both uploaded and finalized recorded audio enter the transcript
   assert.match(worker.block, /async|await/);
   assert.match(
     worker.block,
-    /\.postMessage\s*\(/,
-    "The transcription entrypoint must send audio to the local Whisper worker",
+    /new\s+FormData\s*\(\s*\)/,
+    "The transcription entrypoint must prepare multipart audio for the GPU service",
   );
-  assert.doesNotMatch(worker.block, /FormData|fetch\(\s*["']\/api\/transcribe/);
+  assert.match(worker.block, /(?:fetch|whisperServiceFetch)\s*\(/);
+  assert.match(
+    worker.block,
+    /whisperServiceUrl|NEXT_PUBLIC_WHISPER_SERVICE_URL|WHISPER_SERVICE_URL/,
+  );
+  assert.doesNotMatch(worker.block, /\.postMessage\s*\(|new\s+Worker\s*\(/);
   assert.match(
     source,
     /isTranscribing|transcriptionState/,
@@ -201,6 +206,11 @@ test("TC-TRX-005 a stale transcription response cannot overwrite a newer source"
     "Expected a monotonic transcription request/session ref",
   );
   assert.match(
+    source,
+    /const\s+transcriptionAbortRef\s*=\s*useRef<AbortController\s*\|\s*null>/,
+    "Expected an AbortController ref for superseded service requests",
+  );
+  assert.match(
     worker.block,
     /const\s+(?:request|session)Id\s*=\s*(?:transcription(?:Request|Session)Ref\.current\s*\+\s*1|\+\+transcription(?:Request|Session)Ref\.current)/,
     "Each source must capture a new transcription identity",
@@ -209,6 +219,9 @@ test("TC-TRX-005 a stale transcription response cannot overwrite a newer source"
     worker.block,
     /transcription(?:Request|Session)Ref\.current\s*=\s*(?:request|session)Id|\+\+transcription(?:Request|Session)Ref\.current/,
   );
+  assert.match(worker.block, /transcriptionAbortRef\.current\?\.abort\(\)/);
+  assert.match(worker.block, /const\s+controller\s*=\s*new\s+AbortController\(\)/);
+  assert.match(worker.block, /signal\s*:\s*controller\.signal/);
   assert.match(
     source,
     /if\s*\(\s*transcription(?:Request|Session)Ref\.current\s*!==\s*(?:request|session)Id\s*\)\s*return/,
@@ -229,5 +242,10 @@ test("TC-TRX-005 a stale transcription response cannot overwrite a newer source"
     resetMedia,
     /transcription(?:Request|Session)Ref\.current\s*\+=\s*1/,
     "Reset must invalidate any transcription still in flight",
+  );
+  assert.match(
+    resetMedia,
+    /transcriptionAbortRef\.current\?\.abort\(\)/,
+    "Reset must abort any service request still in flight",
   );
 });
