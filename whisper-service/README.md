@@ -4,10 +4,61 @@ Independent FastAPI service for multilingual speech-to-text with
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper). It returns editable
 word-level timestamps for the Living Transcript video renderer.
 
-The default configuration uses the multilingual `small` model on NVIDIA CUDA
-with `float16`. The model is loaded lazily: `/health` starts immediately, and
-the first `/transcribe` request downloads and initializes the model. Later
-requests reuse the same in-memory model and the persistent Docker cache.
+The model is loaded lazily: `/health` starts immediately, and the first
+`/transcribe` request downloads and initializes the model. Later requests reuse
+the same in-memory model and local cache.
+
+## macOS / local CPU quick start
+
+This path does not require Docker, CUDA, an NVIDIA GPU, or a system FFmpeg
+installation. It uses faster-whisper with CPU `int8` inference and binds only to
+the local loopback interface.
+
+Prerequisite: Python 3.9 or newer. On macOS with Homebrew:
+
+```bash
+brew install python@3.12
+```
+
+Start the service from this directory:
+
+```bash
+./run-local-cpu.sh
+```
+
+The first run creates `.venv`, installs the pinned Python dependencies, and
+starts the API at `http://127.0.0.1:8000`. It does **not** download a speech
+model during startup. Confirm that it is running with:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+The multilingual `small` model is downloaded into
+`~/Library/Caches/LivingTranscript/faster-whisper` only when the first audio
+file is submitted to `/transcribe`. Stop the service with `Ctrl-C`; later starts
+reuse both the virtual environment and model cache.
+
+For optional settings, copy the CPU example before starting:
+
+```bash
+cp cpu.env.example .env.cpu
+./run-local-cpu.sh
+```
+
+The launcher defaults to `WHISPER_DEVICE=cpu`, `WHISPER_COMPUTE_TYPE=int8`, and
+the `small` model. CPU threads, VAD, CORS, and the optional API key can be
+changed in `.env.cpu`. Launcher settings can be overridden for one run; for
+example, use `tiny` for the quickest first test or select another port:
+
+```bash
+WHISPER_MODEL=tiny WHISPER_PORT=8001 ./run-local-cpu.sh
+```
+
+On an Apple Silicon Mac, the default remains CPU inference—faster-whisper does
+not use Metal through this path. `tiny` or `base` is useful for a faster trial;
+multilingual `small` retains better accuracy but takes longer. Override
+`WHISPER_DOWNLOAD_ROOT` to put the model cache somewhere else.
 
 ## GPU quick start
 
@@ -146,9 +197,9 @@ Keep the service on loopback and let the browser connect to it directly. Do not
 publish the unauthenticated port to a public interface merely to avoid a local
 network prompt.
 
-## CPU mode
+## Manual CPU mode
 
-For a local CPU deployment, use `int8` rather than the CUDA `float16` default:
+If a managed virtual environment is preferred, the equivalent manual setup is:
 
 ```bash
 python3 -m venv .venv
@@ -157,7 +208,7 @@ pip install -r requirements.txt
 export WHISPER_DEVICE=cpu
 export WHISPER_COMPUTE_TYPE=int8
 export WHISPER_DOWNLOAD_ROOT="$PWD/.models"
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
 The CUDA image can also run in CPU mode without `--gpus`; build it and start it

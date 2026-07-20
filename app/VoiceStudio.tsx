@@ -366,7 +366,7 @@ export function VoiceStudio() {
   >(null);
   const [transcriptionProgress, setTranscriptionProgress] =
     useState<TranscriptionProgress>({
-      message: "Preparing GPU transcription",
+      message: "Preparing Whisper transcription",
       detail: "Waiting for audio",
     });
   const [transcriptionBackend, setTranscriptionBackend] = useState<string | null>(
@@ -570,7 +570,7 @@ export function VoiceStudio() {
           parsed.protocol === "http:" &&
           !isLoopbackService(parsed)
         ) {
-          throw new Error("Remote GPU services need an HTTPS address.");
+          throw new Error("Remote Whisper services need an HTTPS address.");
         }
       } catch (serviceError) {
         setWhisperServiceState("offline");
@@ -604,14 +604,14 @@ export function VoiceStudio() {
         setWhisperServiceState("ready");
         setWhisperServiceHealth(health);
         setWhisperServiceMessage(
-          `${(health.device ?? "GPU").toUpperCase()} · ${health.model ?? "Whisper"}${health.model_loaded ? " loaded" : " ready"}`,
+          `${(health.device ?? "service").toUpperCase()} · ${health.model ?? "Whisper"}${health.model_loaded ? " loaded" : " ready"}`,
         );
         return true;
       } catch {
         setWhisperServiceState("offline");
         setWhisperServiceHealth(null);
         setWhisperServiceMessage(
-          "Could not reach the service. Start Docker or check the address.",
+          "Could not reach the service. Start the local service or check the address.",
         );
         return false;
       } finally {
@@ -696,7 +696,7 @@ export function VoiceStudio() {
         );
         setTranscriptionError(
           result.detail ||
-            "The GPU service could not transcribe this audio. Check the service and try again.",
+            "The Whisper service could not transcribe this audio. Check the service and try again.",
         );
         return;
       }
@@ -722,7 +722,7 @@ export function VoiceStudio() {
       );
       setDuration(result.duration);
       setTranscriptionProgress({
-        message: "GPU transcription complete",
+        message: "Whisper transcription complete",
         detail: [result.device, result.model].filter(Boolean).join(" · "),
       });
       setWhisperServiceState("ready");
@@ -734,7 +734,7 @@ export function VoiceStudio() {
         model_loaded: true,
       }));
       setWhisperServiceMessage(
-        `${(result.device ?? "GPU").toUpperCase()} · ${result.model ?? "Whisper"} loaded`,
+        `${(result.device ?? "service").toUpperCase()} · ${result.model ?? "Whisper"} loaded`,
       );
       setTranscriptionState("ready");
       setExportNotice(
@@ -751,10 +751,10 @@ export function VoiceStudio() {
       setTranscriptionState("error");
       setWhisperServiceState("offline");
       setWhisperServiceMessage(
-        "Could not reach the service. Start Docker or check the address.",
+        "Could not reach the service. Start the local service or check the address.",
       );
       setTranscriptionError(
-        "The Python Whisper service is unreachable. Start the GPU service, then try transcription again.",
+        "The Python Whisper service is unreachable. Start the local service, then try transcription again.",
       );
     } finally {
       if (transcriptionRequestRef.current === requestId) {
@@ -1063,7 +1063,7 @@ export function VoiceStudio() {
     setTranscriptionLanguage(null);
     setTranscriptionBackend(null);
     setTranscriptionProgress({
-      message: "Preparing GPU transcription",
+      message: "Preparing Whisper transcription",
       detail: "Waiting for audio",
     });
     setIsEditingTranscript(false);
@@ -1494,7 +1494,7 @@ export function VoiceStudio() {
                   <Server size={15} />
                 </span>
                 <span>
-                  <strong>Python GPU Whisper</strong>
+                  <strong>Python Whisper service</strong>
                   <small>
                     {whisperServiceState === "ready"
                       ? `${whisperServiceMessage}${whisperServiceHealth?.compute_type ? ` · ${whisperServiceHealth.compute_type}` : ""}`
@@ -1556,9 +1556,9 @@ export function VoiceStudio() {
                   />
                   <p>{whisperServiceMessage}</p>
                   <small>
-                    Use localhost for Docker on this computer, or an HTTPS URL
-                    for a remote GPU server. Localhost works best in a separate
-                    browser tab. Audio goes only to this address
+                    Use localhost for CPU transcription on this computer, or an
+                    HTTPS URL for a remote server. Localhost works best in a
+                    separate browser tab. Audio goes only to this address
                     {whisperServiceHealth?.max_upload_mb
                       ? ` (up to ${whisperServiceHealth.max_upload_mb} MB)`
                       : ""}
@@ -1652,7 +1652,7 @@ export function VoiceStudio() {
                   <strong>{sourceName}</strong>
                   <small>
                     {transcriptionState === "transcribing"
-                      ? "Transcribing on your GPU…"
+                      ? "Transcribing with Whisper…"
                       : duration
                         ? formatTime(duration)
                         : "Reading audio…"}
@@ -1774,7 +1774,7 @@ export function VoiceStudio() {
                     <AudioLines size={17} />
                   </span>
                   <div>
-                    <strong>GPU Whisper service needs attention</strong>
+                    <strong>Whisper service needs attention</strong>
                     <p>{transcriptionError}</p>
                     {mediaUrl && (
                       <div className="transcript-fallback-actions">
@@ -1807,7 +1807,7 @@ export function VoiceStudio() {
                 <div className="transcript-processing" role="status">
                   <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
                   <div>
-                    <strong>Preparing audio for the GPU</strong>
+                    <strong>Preparing audio for Whisper</strong>
                     <p>Your Python service will begin in a moment.</p>
                   </div>
                 </div>
