@@ -38,7 +38,6 @@ type TranscriptionState =
   | "idle"
   | "transcribing"
   | "ready"
-  | "unavailable"
   | "error";
 
 interface TranscriptWord {
@@ -54,18 +53,51 @@ interface TranscriptCue {
   text: string;
 }
 
-interface TranscriptionPayload {
+interface LocalWhisperChunk {
+  text: string;
+  timestamp: [number, number];
+}
+
+interface LocalWhisperStatusMessage {
+  type: "status";
+  requestId: number;
+  phase: "loading" | "transcribing" | "fallback";
+  message: string;
+  progress?: number;
+  device?: "webgpu" | "wasm";
+}
+
+interface LocalWhisperResultMessage {
+  type: "result";
+  requestId: number;
   text: string;
   language?: string;
-  duration?: number;
-  words?: TranscriptWord[];
-  error?: string;
+  chunks: LocalWhisperChunk[];
+  duration: number;
+  device: "webgpu" | "wasm";
+}
+
+interface LocalWhisperErrorMessage {
+  type: "error";
+  requestId: number;
+  error: string;
+}
+
+type LocalWhisperMessage =
+  | LocalWhisperStatusMessage
+  | LocalWhisperResultMessage
+  | LocalWhisperErrorMessage;
+
+interface TranscriptionProgress {
+  message: string;
+  progress: number | null;
+  device: "webgpu" | "wasm" | null;
 }
 
 const DEFAULT_TRANSCRIPT =
   "The most powerful stories often begin as nothing more than a voice. Give an idea room to breathe, and people will lean in to hear what comes next.";
 const INVISIBLE_CAPTION = "\u200C";
-const MAX_TRANSCRIPTION_BYTES = 25 * 1024 * 1024;
+const WHISPER_SAMPLE_RATE = 16_000;
 
 const ASPECTS: Array<{
   id: AspectRatio;
@@ -106,6 +138,20 @@ function formatTime(value: number) {
     .toString()
     .padStart(2, "0");
   return `${minutes}:${seconds}`;
+}
+
+function countTranscriptWords(text: string) {
+  const content = text.trim();
+  if (!content) return 0;
+
+  if ("Segmenter" in Intl) {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "word" });
+    return Array.from(segmenter.segment(content)).filter(
+      (segment) => segment.isWordLike,
+    ).length;
+  }
+
+  return content.split(/\s+/).filter(Boolean).length;
 }
 
 function chunkTranscript(text: string) {
@@ -179,10 +225,7 @@ function buildTimedCues(
 
     if (!shouldClose) return;
 
-    const cueText = buffer
-      .map((item) => item.word.trim())
-      .join(" ")
-      .replace(/\s+([,.!?;:])/g, "$1");
+    const cueText = joinTimedWords(buffer);
     cues.push({
       id: `timed-${cues.length}`,
       start: Math.max(0, buffer[0].start),
@@ -193,6 +236,41 @@ function buildTimedCues(
   });
 
   return cues;
+}
+
+function joinTimedWords(words: TranscriptWord[]) {
+  const cjkCharacter = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+  const attachingPunctuation =
+    /^[,.!?;:，。！？；：、…)}\]》」』”’%]/;
+
+  return words.reduce((text, item) => {
+    const word = item.word.trim();
+    if (!word) return text;
+    if (!text) return word;
+
+    const previousCharacter = text.at(-1) ?? "";
+    const shouldAttach =
+      attachingPunctuation.test(word) ||
+      (cjkCharacter.test(previousCharacter) && cjkCharacter.test(word[0]));
+
+    return `${text}${shouldAttach ? "" : " "}${word}`;
+  }, "");
+}
+
+function wordsFromWhisperChunks(chunks: LocalWhisperChunk[]) {
+  return chunks.flatMap((chunk) => {
+    const [start, end] = chunk.timestamp;
+    if (
+      !chunk.text.trim() ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      end < start
+    ) {
+      return [];
+    }
+
+    return [{ word: chunk.text, start, end }];
+  });
 }
 
 function buildBlankCues(durationHint: number): TranscriptCue[] {
@@ -227,6 +305,44 @@ function audioExtensionForType(type: string) {
   if (type.includes("wav")) return "wav";
   if (type.includes("mpeg") || type.includes("mp3")) return "mp3";
   return "webm";
+}
+
+async function decodeAudioForWhisper(file: File) {
+  const AudioContextClass =
+    window.AudioContext ||
+    (window as typeof window & { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioContextClass) {
+    throw new Error("Audio decoding is not supported in this browser.");
+  }
+
+  const decodingContext = new AudioContextClass();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await decodingContext.decodeAudioData(await file.arrayBuffer());
+  } finally {
+    await decodingContext.close().catch(() => undefined);
+  }
+
+  const frameCount = Math.max(
+    1,
+    Math.ceil(decoded.duration * WHISPER_SAMPLE_RATE),
+  );
+  const resamplingContext = new OfflineAudioContext(
+    1,
+    frameCount,
+    WHISPER_SAMPLE_RATE,
+  );
+  const source = resamplingContext.createBufferSource();
+  source.buffer = decoded;
+  source.connect(resamplingContext.destination);
+  source.start();
+  const rendered = await resamplingContext.startRendering();
+
+  return {
+    audio: new Float32Array(rendered.getChannelData(0)),
+    duration: rendered.duration,
+  };
 }
 
 function getSupportedAudioMimeType() {
@@ -278,6 +394,12 @@ export function VoiceStudio() {
   const [transcriptionLanguage, setTranscriptionLanguage] = useState<
     string | null
   >(null);
+  const [transcriptionProgress, setTranscriptionProgress] =
+    useState<TranscriptionProgress>({
+      message: "Preparing local Whisper",
+      progress: null,
+      device: null,
+    });
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [sourceName, setSourceName] = useState("Sample thought");
@@ -309,7 +431,9 @@ export function VoiceStudio() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const sourceFileRef = useRef<File | null>(null);
   const transcriptionRequestRef = useRef(0);
-  const transcriptionAbortRef = useRef<AbortController | null>(null);
+  const transcriptionWorkerRef = useRef<Worker | null>(null);
+  const transcriptionBusyRef = useRef(false);
+  const transcriptionCancelRef = useRef<(() => void) | null>(null);
   const microphoneRequestRef = useRef(0);
   const microphoneWaitTimerRef = useRef<number | null>(null);
   const recordingSessionRef = useRef(0);
@@ -324,8 +448,7 @@ export function VoiceStudio() {
   const transcriptWordCount = useMemo(
     () =>
       transcriptCues.reduce(
-        (total, cue) =>
-          total + cue.text.trim().split(/\s+/).filter(Boolean).length,
+        (total, cue) => total + countTranscriptWords(cue.text),
         0,
       ),
     [transcriptCues],
@@ -426,84 +549,164 @@ export function VoiceStudio() {
     sourceFileRef.current = file;
     const requestId = transcriptionRequestRef.current + 1;
     transcriptionRequestRef.current = requestId;
-    transcriptionAbortRef.current?.abort();
-    const controller = new AbortController();
-    transcriptionAbortRef.current = controller;
+
+    transcriptionCancelRef.current?.();
+    transcriptionCancelRef.current = null;
+    if (transcriptionBusyRef.current) {
+      transcriptionWorkerRef.current?.terminate();
+      transcriptionWorkerRef.current = null;
+    }
+    transcriptionBusyRef.current = true;
 
     setTranscriptCues([]);
     setTranscriptionLanguage(null);
     setTranscriptionError(null);
+    setTranscriptionProgress({
+      message: "Decoding audio on this device",
+      progress: null,
+      device: null,
+    });
     setIsEditingTranscript(false);
     setExportNotice(null);
-
-    if (file.size > MAX_TRANSCRIPTION_BYTES) {
-      transcriptionAbortRef.current = null;
-      setTranscriptionState("error");
-      setTranscriptionError(
-        "This file is over the 25 MB transcription limit. Use a shorter or compressed audio file.",
-      );
-      return;
-    }
-
     setTranscriptionState("transcribing");
 
-    try {
-      const formData = new FormData();
-      formData.append("file", file, file.name);
-      const response = await fetch("/api/transcribe", {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
-      const payload = (await response
-        .json()
-        .catch(() => ({}))) as TranscriptionPayload;
+    let stage: "decoding" | "model" = "decoding";
+    let activeWorker: Worker | null = null;
 
+    try {
+      const decoded = await decodeAudioForWhisper(file);
       if (transcriptionRequestRef.current !== requestId) return;
-      if (!response.ok) {
-        setTranscriptionState(response.status === 503 ? "unavailable" : "error");
-        setTranscriptionError(
-          payload.error ||
-            "Automatic captions could not be generated. Your audio is still ready to use.",
-        );
-        return;
+
+      if (decoded.duration < 0.2) {
+        throw new Error("The audio clip is empty or too short to transcribe.");
       }
 
+      setDuration(decoded.duration);
+      setTranscriptionProgress({
+        message: "Starting local Whisper",
+        progress: null,
+        device: null,
+      });
+      stage = "model";
+
+      activeWorker = transcriptionWorkerRef.current;
+      if (!activeWorker) {
+        activeWorker = new Worker(
+          new URL("./lib/local-whisper.worker.ts", import.meta.url),
+          { type: "module" },
+        );
+        transcriptionWorkerRef.current = activeWorker;
+      }
+
+      const result = await new Promise<LocalWhisperResultMessage>(
+        (resolve, reject) => {
+          let cancelRequest: (() => void) | null = null;
+          const handleMessage = (event: MessageEvent<LocalWhisperMessage>) => {
+            const message = event.data;
+            if (message.requestId !== requestId) return;
+
+            if (message.type === "status") {
+              const progress =
+                typeof message.progress === "number"
+                  ? Math.max(0, Math.min(100, message.progress))
+                  : null;
+              setTranscriptionProgress({
+                message: message.message,
+                progress,
+                device: message.device ?? null,
+              });
+              return;
+            }
+
+            cleanup();
+            if (message.type === "result") resolve(message);
+            else reject(new Error(message.error));
+          };
+          const handleError = (event: ErrorEvent) => {
+            cleanup();
+            reject(new Error(event.message || "The local Whisper worker stopped."));
+          };
+          const cleanup = () => {
+            activeWorker?.removeEventListener("message", handleMessage);
+            activeWorker?.removeEventListener("error", handleError);
+            if (transcriptionCancelRef.current === cancelRequest) {
+              transcriptionCancelRef.current = null;
+            }
+          };
+
+          cancelRequest = () => {
+            cleanup();
+            reject(new DOMException("Local transcription cancelled.", "AbortError"));
+          };
+          transcriptionCancelRef.current = cancelRequest;
+
+          activeWorker?.addEventListener("message", handleMessage);
+          activeWorker?.addEventListener("error", handleError);
+          activeWorker?.postMessage(
+            {
+              type: "transcribe",
+              requestId,
+              audio: decoded.audio,
+              duration: decoded.duration,
+            },
+            [decoded.audio.buffer],
+          );
+        },
+      );
+
+      if (transcriptionRequestRef.current !== requestId) return;
       const cues = buildTimedCues(
-        payload.words,
-        payload.text ?? "",
-        payload.duration,
+        wordsFromWhisperChunks(result.chunks),
+        result.text,
+        result.duration,
       );
       if (!cues.length) {
         setTranscriptionState("error");
         setTranscriptionError(
-          "No speech was detected in this audio. Try a clearer recording or another file.",
+          "No speech was detected. Try a clearer recording or another audio file.",
         );
         return;
       }
 
       setTranscriptCues(cues);
-      setTranscriptionLanguage(payload.language ?? null);
-      if (payload.duration && payload.duration > 0) {
-        setDuration(payload.duration);
-      }
+      setTranscriptionLanguage(result.language ?? null);
+      setDuration(result.duration);
+      setTranscriptionProgress({
+        message: "Local transcription complete",
+        progress: 100,
+        device: result.device,
+      });
       setTranscriptionState("ready");
-      setExportNotice("Timed captions are ready and synced to your audio.");
+      setExportNotice(
+        "Timed captions are synced. Your audio was transcribed on this device.",
+      );
     } catch (transcriptionFailure) {
+      if (transcriptionRequestRef.current !== requestId) return;
       if (
         transcriptionFailure instanceof DOMException &&
         transcriptionFailure.name === "AbortError"
       ) {
         return;
       }
-      if (transcriptionRequestRef.current !== requestId) return;
+      if (
+        activeWorker &&
+        transcriptionWorkerRef.current === activeWorker
+      ) {
+        activeWorker.terminate();
+        transcriptionWorkerRef.current = null;
+      }
       setTranscriptionState("error");
       setTranscriptionError(
-        "Automatic captions could not be generated. Check your connection and try again.",
+        stage === "decoding"
+          ? "This browser could not decode the audio. Try MP3, WAV, M4A, or WebM."
+          : "Local Whisper could not finish. On the first run, stay online while the model downloads, then try again.",
       );
+      if (transcriptionFailure instanceof Error) {
+        console.error("Local Whisper transcription failed:", transcriptionFailure);
+      }
     } finally {
       if (transcriptionRequestRef.current === requestId) {
-        transcriptionAbortRef.current = null;
+        transcriptionBusyRef.current = false;
       }
     }
   }, []);
@@ -591,8 +794,13 @@ export function VoiceStudio() {
       setShowMicrophoneHelp(false);
       micStreamRef.current = stream;
       transcriptionRequestRef.current += 1;
-      transcriptionAbortRef.current?.abort();
-      transcriptionAbortRef.current = null;
+      transcriptionCancelRef.current?.();
+      transcriptionCancelRef.current = null;
+      if (transcriptionBusyRef.current) {
+        transcriptionWorkerRef.current?.terminate();
+        transcriptionWorkerRef.current = null;
+        transcriptionBusyRef.current = false;
+      }
       sourceFileRef.current = null;
       setTranscriptCues([]);
       setTranscriptionState("idle");
@@ -778,8 +986,11 @@ export function VoiceStudio() {
 
   const resetMedia = useCallback(async () => {
     transcriptionRequestRef.current += 1;
-    transcriptionAbortRef.current?.abort();
-    transcriptionAbortRef.current = null;
+    transcriptionCancelRef.current?.();
+    transcriptionCancelRef.current = null;
+    transcriptionWorkerRef.current?.terminate();
+    transcriptionWorkerRef.current = null;
+    transcriptionBusyRef.current = false;
     sourceFileRef.current = null;
     microphoneRequestRef.current += 1;
     if (microphoneWaitTimerRef.current !== null) {
@@ -805,6 +1016,11 @@ export function VoiceStudio() {
     setTranscriptionState("idle");
     setTranscriptionError(null);
     setTranscriptionLanguage(null);
+    setTranscriptionProgress({
+      message: "Preparing local Whisper",
+      progress: null,
+      device: null,
+    });
     setIsEditingTranscript(false);
     setIsRequestingMic(false);
     setIsFinalizingRecording(false);
@@ -1066,7 +1282,11 @@ export function VoiceStudio() {
   useEffect(() => {
     return () => {
       transcriptionRequestRef.current += 1;
-      transcriptionAbortRef.current?.abort();
+      transcriptionCancelRef.current?.();
+      transcriptionCancelRef.current = null;
+      transcriptionWorkerRef.current?.terminate();
+      transcriptionWorkerRef.current = null;
+      transcriptionBusyRef.current = false;
       microphoneRequestRef.current += 1;
       if (microphoneWaitTimerRef.current !== null) {
         window.clearTimeout(microphoneWaitTimerRef.current);
@@ -1085,6 +1305,12 @@ export function VoiceStudio() {
   const playbackProgress = displayDuration
     ? Math.min(100, (displayTime / displayDuration) * 100)
     : 0;
+  const localTranscriptionDeviceLabel =
+    transcriptionProgress.device === "webgpu"
+      ? "WebGPU"
+      : transcriptionProgress.device === "wasm"
+        ? "WASM"
+        : "browser";
 
   return (
     <main className="studio-shell">
@@ -1282,8 +1508,8 @@ export function VoiceStudio() {
 
             {!mediaUrl && !isRecording && !isFinalizingRecording && (
               <p className="microphone-hint">
-                Your browser will ask for microphone access. Nothing is uploaded
-                while you record.
+                Your browser will ask for microphone access. Recording and
+                transcription stay on this device.
               </p>
             )}
 
@@ -1302,7 +1528,7 @@ export function VoiceStudio() {
                   <strong>{sourceName}</strong>
                   <small>
                     {transcriptionState === "transcribing"
-                      ? "Creating timed captions…"
+                      ? "Running local Whisper…"
                       : duration
                         ? formatTime(duration)
                         : "Reading audio…"}
@@ -1388,8 +1614,9 @@ export function VoiceStudio() {
                 <div>
                   <strong>Captions arrive with your audio</strong>
                   <p>
-                    Upload or record first. Speech is turned into timed subtitle
-                    cues automatically.
+                    Upload or record first. Local Whisper creates word-timed
+                    cues without uploading your audio. The first run downloads
+                    the model; later runs use the browser cache.
                   </p>
                 </div>
               </div>
@@ -1409,25 +1636,35 @@ export function VoiceStudio() {
               <div className="transcript-processing" role="status">
                 <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
                 <div>
-                  <strong>Creating timed captions</strong>
-                  <p>Whisper is aligning each word to the audio.</p>
+                  <strong>{transcriptionProgress.message}</strong>
+                  <p>
+                    {transcriptionProgress.progress !== null
+                      ? `${Math.round(transcriptionProgress.progress)}% · `
+                      : ""}
+                    Local {localTranscriptionDeviceLabel} · audio stays on this
+                    device
+                  </p>
+                  <span
+                    className={`local-model-progress ${transcriptionProgress.progress === null ? "is-indeterminate" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <i
+                      style={{
+                        width: `${transcriptionProgress.progress ?? 36}%`,
+                      }}
+                    />
+                  </span>
                 </div>
               </div>
             )}
 
-            {!isRecording &&
-              (transcriptionState === "unavailable" ||
-                transcriptionState === "error") && (
+            {!isRecording && transcriptionState === "error" && (
                 <div className="transcript-empty is-warning" role="status">
                   <span className="transcript-state-icon" aria-hidden="true">
                     <AudioLines size={17} />
                   </span>
                   <div>
-                    <strong>
-                      {transcriptionState === "unavailable"
-                        ? "Whisper needs to be connected"
-                        : "Captions need another pass"}
-                    </strong>
+                    <strong>Local Whisper needs another pass</strong>
                     <p>{transcriptionError}</p>
                     {mediaUrl && (
                       <div className="transcript-fallback-actions">
@@ -1457,8 +1694,8 @@ export function VoiceStudio() {
                 <div className="transcript-processing" role="status">
                   <LoaderCircle className="is-spinning" size={18} aria-hidden="true" />
                   <div>
-                    <strong>Preparing your audio</strong>
-                    <p>Timed captions will begin in a moment.</p>
+                    <strong>Preparing audio locally</strong>
+                    <p>The local Whisper worker will begin in a moment.</p>
                   </div>
                 </div>
               )}
@@ -1514,6 +1751,7 @@ export function VoiceStudio() {
                     {transcriptionLanguage
                       ? ` · ${transcriptionLanguage.toUpperCase()}`
                       : ""}
+                    {` · Local ${localTranscriptionDeviceLabel}`}
                   </span>
                   <button
                     className="text-button"

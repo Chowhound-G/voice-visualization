@@ -103,9 +103,10 @@ test("TC-TRX-002 both uploaded and finalized recorded audio enter the transcript
   assert.match(worker.block, /async|await/);
   assert.match(
     worker.block,
-    /FormData|pipeline\s*\(|transcrib/i,
-    "The worker must send audio to, or run, a speech-to-text model",
+    /\.postMessage\s*\(/,
+    "The transcription entrypoint must send audio to the local Whisper worker",
   );
+  assert.doesNotMatch(worker.block, /FormData|fetch\(\s*["']\/api\/transcribe/);
   assert.match(
     source,
     /isTranscribing|transcriptionState/,
@@ -201,23 +202,23 @@ test("TC-TRX-005 a stale transcription response cannot overwrite a newer source"
   );
   assert.match(
     worker.block,
-    /const\s+(?:request|session)Id\s*=\s*transcription(?:Request|Session)Ref\.current\s*\+\s*1/,
+    /const\s+(?:request|session)Id\s*=\s*(?:transcription(?:Request|Session)Ref\.current\s*\+\s*1|\+\+transcription(?:Request|Session)Ref\.current)/,
     "Each source must capture a new transcription identity",
   );
   assert.match(
     worker.block,
-    /transcription(?:Request|Session)Ref\.current\s*=\s*(?:request|session)Id/,
+    /transcription(?:Request|Session)Ref\.current\s*=\s*(?:request|session)Id|\+\+transcription(?:Request|Session)Ref\.current/,
   );
   assert.match(
-    worker.block,
+    source,
     /if\s*\(\s*transcription(?:Request|Session)Ref\.current\s*!==\s*(?:request|session)Id\s*\)\s*return/,
     "The identity must be checked after awaiting model output and before setting cues",
   );
 
-  const guardIndex = worker.block.search(
+  const guardIndex = source.search(
     /if\s*\(\s*transcription(?:Request|Session)Ref\.current\s*!==/,
   );
-  const setterIndex = worker.block
+  const setterIndex = source
     .slice(Math.max(0, guardIndex))
     .search(/set(?:Transcript|Caption)Cues\s*\(/);
   assert.ok(
