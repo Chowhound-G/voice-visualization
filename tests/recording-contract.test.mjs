@@ -72,9 +72,10 @@ test("TC-REC-001 stop waits for MediaRecorder finalization before releasing the 
     "chunks.find((chunk) => chunk.type)",
     "new Blob(chunks",
     "if (blob.size < 128)",
-    "URL.createObjectURL(blob)",
+    "URL.createObjectURL(recordingFile)",
     "await applyMediaUrl(",
     "setIsFinalizingRecording(false)",
+    "await transcribeAudio(recordingFile)",
   ]);
   assert.match(stopEvent, /capturedDuration/);
   assert.match(stopEvent, /empty recording/i);
@@ -193,4 +194,104 @@ test("TC-REC-006 reset and unmount invalidate late recorder callbacks", async ()
   assert.match(cleanup, /microphoneRequestRef\.current \+= 1/);
   assert.match(cleanup, /recordingSessionRef\.current \+= 1/);
   assert.match(cleanup, /micStreamRef\.current\?\.getTracks\(\)/);
+});
+
+test("TC-REC-007 finalized browser audio is decoded and normalized to PCM WAV", async () => {
+  const source = await sourcePromise;
+  const startRecording = between(
+    source,
+    "const startRecording = useCallback",
+    "const handleFile = useCallback",
+  );
+  const stopEvent = between(
+    startRecording,
+    'recorder.addEventListener("stop"',
+    'recorder.addEventListener("error"',
+  );
+
+  assert.match(source, /decodeAudioData\s*\(/);
+  assert.match(source, /new\s+DataView\s*\(/);
+  assert.match(source, /["']RIFF["']/);
+  assert.match(source, /["']WAVE["']/);
+  assert.match(source, /["']fmt ["']/);
+  assert.match(source, /["']data["']/);
+  assert.match(source, /setInt16\s*\(/);
+  assert.match(source, /["']audio\/wav["']/);
+
+  const blobIndex = stopEvent.search(/const\s+blob\s*=/);
+  const normalizeIndex = stopEvent.search(
+    /await\s+\w*(?:recording|wav|decode|normaliz|prepare)\w*\(\s*blob\b/i,
+  );
+  const objectUrlIndex = stopEvent.indexOf("URL.createObjectURL(recordingFile)");
+  const transcriptionIndex = stopEvent.indexOf(
+    "await transcribeAudio(recordingFile)",
+  );
+
+  assert.ok(blobIndex >= 0, "Expected the finalized MediaRecorder Blob");
+  assert.ok(
+    normalizeIndex > blobIndex,
+    "The finalized Blob must be decoded and converted to WAV before use",
+  );
+  assert.ok(
+    objectUrlIndex > normalizeIndex && transcriptionIndex > objectUrlIndex,
+    "The same normalized recordingFile must power playback and transcription",
+  );
+  const applyIndex = stopEvent.indexOf("await applyMediaUrl(");
+  const applyMediaCall = stopEvent.slice(applyIndex, transcriptionIndex);
+  assert.doesNotMatch(
+    applyMediaCall,
+    /capturedDuration/,
+    "Wall-clock recording time is not proof of decoded media duration",
+  );
+  assert.match(
+    applyMediaCall,
+    /(?:decoded|normalized|wav)\w*\.duration|\b(?:decoded|normalized|wav|audio)Duration\b/i,
+    "Playback duration must come from decoded audio",
+  );
+});
+
+test("TC-REC-008 near-silent recordings stop before playback and transcription", async () => {
+  const source = await sourcePromise;
+  const startRecording = between(
+    source,
+    "const startRecording = useCallback",
+    "const handleFile = useCallback",
+  );
+  const stopEvent = between(
+    startRecording,
+    'recorder.addEventListener("stop"',
+    'recorder.addEventListener("error"',
+  );
+
+  assert.match(
+    source,
+    /MIN_(?:AUDIBLE|RECORDING)_RMS|(?:RMS|SILENCE)_THRESHOLD|\.peak\s*<\s*0?\.\d+[\s\S]{0,120}\.rms\s*<\s*0?\.\d+/,
+  );
+  assert.match(source, /Math\.sqrt\s*\(/);
+  assert.match(source, /near(?:ly)?Silent|isSilent|\.peak[\s\S]{0,120}\.rms/i);
+  assert.match(
+    stopEvent,
+    /if\s*\([^)]*(?:silent|rms)[^)]*\)\s*\{[\s\S]{0,700}setError\s*\([\s\S]{0,350}return;/i,
+    "Near-silent PCM must produce an actionable error and return early",
+  );
+
+  const silenceGuardIndex = stopEvent.search(/if\s*\([^)]*(?:silent|rms)/i);
+  const objectUrlIndex = stopEvent.indexOf("URL.createObjectURL(recordingFile)");
+  const transcriptionIndex = stopEvent.indexOf("transcribeAudio(recordingFile)");
+  assert.ok(
+    silenceGuardIndex >= 0 &&
+      objectUrlIndex > silenceGuardIndex &&
+      transcriptionIndex > silenceGuardIndex,
+    "Silence guard must prevent playback and misleading transcription",
+  );
+});
+
+test("TC-REC-009 audio decode failures are surfaced by the player", async () => {
+  const source = await sourcePromise;
+  const audioElement = between(source, "      <audio", "      />");
+
+  assert.match(audioElement, /onError=\{/);
+  assert.match(audioElement, /setIsPlaying\(false\)/);
+  assert.match(audioElement, /setError\s*\(/);
+  assert.match(audioElement, /play|decode|audio/i);
 });

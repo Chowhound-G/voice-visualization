@@ -249,3 +249,61 @@ test("TC-TRX-005 a stale transcription response cannot overwrite a newer source"
     "Reset must abort any service request still in flight",
   );
 });
+
+test("TC-TRX-006 low VAD speech ratio cannot create misleading captions", async () => {
+  const source = await sourcePromise;
+  const worker = transcriptWorker(source);
+
+  assert.match(source, /duration_after_vad\??:\s*number/);
+  assert.match(
+    source,
+    /MIN_(?:(?:VAD|RECORDING)_)?SPEECH_RATIO|MIN_SPEECH_(?:RATIO|FRACTION)|speechRatio\s*<\s*0?\.\d+/,
+  );
+  assert.match(worker.block, /result\.duration_after_vad/);
+  assert.match(worker.block, /(?:vad|speech)Ratio/i);
+
+  const vadGuardIndex = worker.block.search(
+    /if\s*\([^)]*(?:vad|speech)(?:Ratio|Fraction)[^)]*\)/i,
+  );
+  const cueBuildIndex = worker.block.indexOf("buildTimedCues(");
+  assert.ok(
+    vadGuardIndex >= 0 && cueBuildIndex > vadGuardIndex,
+    "VAD speech ratio must be checked before subtitle cues are built",
+  );
+
+  const vadGuard = worker.block.slice(vadGuardIndex, cueBuildIndex);
+  assert.match(vadGuard, /setTranscriptionError\s*\(/);
+  assert.match(vadGuard, /return;/);
+  assert.match(vadGuard, /silence|speech|voice/i);
+});
+
+test("TC-TRX-007 HTTP 422 is a media error, not a service outage", async () => {
+  const source = await sourcePromise;
+  const worker = transcriptWorker(source);
+  const nonOkBranch = between(
+    worker.block,
+    "if (!response.ok)",
+    "const cues = buildTimedCues(",
+  );
+  const mediaErrorMatch = nonOkBranch.match(
+    /if\s*\(\s*response\.status\s*===\s*422\s*\)\s*\{([\s\S]*?)\n\s*\}/,
+  );
+
+  if (mediaErrorMatch) {
+    assert.match(mediaErrorMatch[1], /setTranscriptionError\s*\(/);
+    assert.match(mediaErrorMatch[1], /return;/);
+    assert.doesNotMatch(
+      mediaErrorMatch[1],
+      /setWhisperServiceState\(\s*["']offline["']\s*\)/,
+      "A responding service must not be marked offline for undecodable media",
+    );
+  } else {
+    assert.match(
+      nonOkBranch,
+      /setWhisperServiceState\(\s*response\.status\s*>=\s*500\s*\?\s*["']offline["']\s*:\s*["']ready["']\s*\)/,
+      "Only server failures may mark the service offline; HTTP 422 must remain ready",
+    );
+    assert.match(nonOkBranch, /setTranscriptionError\s*\(/);
+    assert.match(nonOkBranch, /return;/);
+  }
+});

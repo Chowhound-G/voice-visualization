@@ -82,11 +82,21 @@ interface TranscriptionProgress {
   detail: string;
 }
 
+interface NormalizedRecording {
+  file: File;
+  duration: number;
+  peak: number;
+  rms: number;
+}
+
 const DEFAULT_TRANSCRIPT =
   "The most powerful stories often begin as nothing more than a voice. Give an idea room to breathe, and people will lean in to hear what comes next.";
 const INVISIBLE_CAPTION = "\u200C";
 const WHISPER_SERVICE_STORAGE_KEY = "living-transcript-whisper-service";
 const WHISPER_SERVICE_KEY_STORAGE_KEY = "living-transcript-whisper-key";
+const MIN_RECORDING_PEAK = 0.005;
+const MIN_RECORDING_RMS = 0.001;
+const MIN_RECORDING_SPEECH_RATIO = 0.06;
 const CONFIGURED_WHISPER_SERVICE_URL =
   process.env.NEXT_PUBLIC_WHISPER_SERVICE_URL?.trim() ||
   "http://127.0.0.1:8000";
@@ -270,14 +280,6 @@ function formatCueTime(value: number) {
   return `${minutes}:${seconds.toFixed(1).padStart(4, "0")}`;
 }
 
-function audioExtensionForType(type: string) {
-  if (type.includes("mp4") || type.includes("m4a")) return "m4a";
-  if (type.includes("ogg")) return "ogg";
-  if (type.includes("wav")) return "wav";
-  if (type.includes("mpeg") || type.includes("mp3")) return "mp3";
-  return "webm";
-}
-
 function normalizeWhisperServiceUrl(value: string) {
   const url = new URL(value.trim());
   if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -324,6 +326,85 @@ function getSupportedAudioMimeType() {
       "audio/webm",
     ].find((type) => MediaRecorder.isTypeSupported(type)) ?? ""
   );
+}
+
+function writeWaveText(view: DataView, offset: number, value: string) {
+  for (let index = 0; index < value.length; index += 1) {
+    view.setUint8(offset + index, value.charCodeAt(index));
+  }
+}
+
+function encodeAudioBufferAsWave(audioBuffer: AudioBuffer) {
+  const frameCount = audioBuffer.length;
+  const channelCount = Math.max(1, audioBuffer.numberOfChannels);
+  const bytesPerSample = 2;
+  const dataBytes = frameCount * bytesPerSample;
+  const waveBuffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(waveBuffer);
+  const channels = Array.from({ length: channelCount }, (_, index) =>
+    audioBuffer.getChannelData(index),
+  );
+
+  writeWaveText(view, 0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeWaveText(view, 8, "WAVE");
+  writeWaveText(view, 12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, audioBuffer.sampleRate, true);
+  view.setUint32(28, audioBuffer.sampleRate * bytesPerSample, true);
+  view.setUint16(32, bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeWaveText(view, 36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  let peak = 0;
+  let squareSum = 0;
+  for (let frame = 0; frame < frameCount; frame += 1) {
+    let sample = 0;
+    for (const channel of channels) sample += channel[frame] ?? 0;
+    sample = Math.max(-1, Math.min(1, sample / channelCount));
+    peak = Math.max(peak, Math.abs(sample));
+    squareSum += sample * sample;
+    view.setInt16(
+      44 + frame * bytesPerSample,
+      sample < 0 ? sample * 0x8000 : sample * 0x7fff,
+      true,
+    );
+  }
+
+  return {
+    blob: new Blob([waveBuffer], { type: "audio/wav" }),
+    peak,
+    rms: Math.sqrt(squareSum / Math.max(1, frameCount)),
+  };
+}
+
+async function normalizeRecordingAsWave(
+  recordingBlob: Blob,
+  audioContext: AudioContext,
+): Promise<NormalizedRecording> {
+  const encodedBytes = await recordingBlob.arrayBuffer();
+  const decodedAudio = await audioContext.decodeAudioData(encodedBytes.slice(0));
+  if (
+    decodedAudio.length === 0 ||
+    !Number.isFinite(decodedAudio.duration) ||
+    decodedAudio.duration <= 0
+  ) {
+    throw new Error("The recording contains no decodable audio frames.");
+  }
+
+  const { blob, peak, rms } = encodeAudioBufferAsWave(decodedAudio);
+  return {
+    file: new File([blob], "voice-recording.wav", {
+      type: "audio/wav",
+      lastModified: Date.now(),
+    }),
+    duration: decodedAudio.duration,
+    peak,
+    rms,
+  };
 }
 
 function getSupportedVideoMimeType() {
@@ -690,13 +771,35 @@ export function VoiceStudio() {
       if (transcriptionRequestRef.current !== requestId) return;
       if (!response.ok) {
         setTranscriptionState("error");
-        setWhisperServiceState("offline");
+        setWhisperServiceState(response.status >= 500 ? "offline" : "ready");
         setWhisperServiceMessage(
           result.detail || `The service returned ${response.status}.`,
         );
         setTranscriptionError(
           result.detail ||
             "The Whisper service could not transcribe this audio. Check the service and try again.",
+        );
+        return;
+      }
+
+      const speechDuration = result.duration_after_vad;
+      const speechRatio =
+        typeof speechDuration === "number" && result.duration > 0
+          ? speechDuration / result.duration
+          : null;
+      if (
+        file.name === "voice-recording.wav" &&
+        result.duration >= 8 &&
+        speechRatio !== null &&
+        speechRatio < MIN_RECORDING_SPEECH_RATIO
+      ) {
+        setTranscriptionState("error");
+        setWhisperServiceState("ready");
+        setWhisperServiceMessage(
+          `${(result.device ?? "service").toUpperCase()} · ${result.model ?? "Whisper"} loaded`,
+        );
+        setTranscriptionError(
+          "Almost all of this recording is silent. Check the selected microphone and input level, then record again.",
         );
         return;
       }
@@ -833,9 +936,11 @@ export function VoiceStudio() {
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          autoGainControl: true,
-          echoCancellation: true,
-          noiseSuppression: true,
+          autoGainControl: false,
+          channelCount: { ideal: 1 },
+          echoCancellation: false,
+          noiseSuppression: false,
+          sampleRate: { ideal: 48_000 },
         },
       });
       if (microphoneRequestRef.current !== microphoneRequestId) {
@@ -858,8 +963,11 @@ export function VoiceStudio() {
 
       const mimeType = getSupportedAudioMimeType();
       const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+        ? new MediaRecorder(stream, {
+            mimeType,
+            audioBitsPerSecond: 128_000,
+          })
+        : new MediaRecorder(stream, { audioBitsPerSecond: 128_000 });
       const chunks: Blob[] = [];
       const startedAt = performance.now();
       const sessionId = recordingSessionRef.current + 1;
@@ -914,17 +1022,63 @@ export function VoiceStudio() {
           setSourceKind(previousSourceKind);
           return;
         }
-        const url = URL.createObjectURL(blob);
-        const recordingFile = new File(
-          [blob],
-          `voice-recording.${audioExtensionForType(type)}`,
-          { type: type || "audio/webm" },
-        );
+
+        let normalizedRecording: NormalizedRecording;
+        try {
+          const audioContext = ensureBaseAudioGraph();
+          normalizedRecording = await normalizeRecordingAsWave(
+            blob,
+            audioContext,
+          );
+        } catch {
+          setIsFinalizingRecording(false);
+          setError(
+            "The browser could not finalize a playable recording. Check the microphone and try again—or upload an audio file.",
+          );
+          setSourceName(previousSourceName);
+          setSourceKind(previousSourceKind);
+          return;
+        }
+
+        const durationDrift =
+          capturedDuration > 0
+            ? Math.abs(normalizedRecording.duration - capturedDuration) /
+              capturedDuration
+            : 0;
+        if (capturedDuration >= 1 && durationDrift > 0.45) {
+          setIsFinalizingRecording(false);
+          setError(
+            "The browser produced a recording with invalid timing. Record again in a standalone browser tab, or upload an audio file.",
+          );
+          setSourceName(previousSourceName);
+          setSourceKind(previousSourceKind);
+          return;
+        }
+
+        const recordingFile = normalizedRecording.file;
+        if (
+          normalizedRecording.peak < MIN_RECORDING_PEAK &&
+          normalizedRecording.rms < MIN_RECORDING_RMS
+        ) {
+          setIsFinalizingRecording(false);
+          setTranscriptionState("error");
+          setTranscriptionError(
+            "The microphone signal is nearly silent. Check the selected input and its level, then record again.",
+          );
+          setError(
+            "The recorded file is almost silent. Check the microphone input level before recording again.",
+          );
+          setSourceName(previousSourceName);
+          setSourceKind(previousSourceKind);
+          return;
+        }
+
+        const url = URL.createObjectURL(recordingFile);
         await applyMediaUrl(
           url,
           "Fresh recording",
           "recording",
-          capturedDuration,
+          normalizedRecording.duration,
         );
         setIsFinalizingRecording(false);
         setExportNotice("Recording ready. Creating timed captions…");
@@ -1977,6 +2131,12 @@ export function VoiceStudio() {
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
         onEnded={() => setIsPlaying(false)}
+        onError={() => {
+          setIsPlaying(false);
+          setError(
+            "This recording could not be played. Record again in a standalone browser tab, or upload an audio file.",
+          );
+        }}
       />
     </main>
   );
