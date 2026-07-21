@@ -52,6 +52,7 @@ interface TranscriptCue {
   start: number;
   end: number;
   text: string;
+  emphasizedWord: string | null | undefined;
 }
 
 interface WhisperServicePayload {
@@ -198,6 +199,7 @@ function buildEvenCues(
     start: (duration * index) / phrases.length,
     end: (duration * (index + 1)) / phrases.length,
     text: phrase,
+    emphasizedWord: undefined,
   }));
 }
 
@@ -241,6 +243,7 @@ function buildTimedCues(
       start: Math.max(0, buffer[0].start),
       end: Math.max(buffer[0].start + 0.2, word.end),
       text: cueText,
+      emphasizedWord: undefined,
     });
     buffer = [];
   });
@@ -267,10 +270,164 @@ function joinTimedWords(words: TranscriptWord[]) {
   }, "");
 }
 
+function cueAtTime(cues: TranscriptCue[], time: number) {
+  for (let index = cues.length - 1; index >= 0; index -= 1) {
+    const cue = cues[index];
+    if (time >= cue.start - 0.04 && time <= cue.end + 0.1) return cue;
+  }
+  return null;
+}
+
 function captionAtTime(cues: TranscriptCue[], time: number) {
+  return cueAtTime(cues, time)?.text || INVISIBLE_CAPTION;
+}
+
+function normalizeCaptionWord(value: string) {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u2010-\u2015]/g, "-")
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+}
+
+function captionWordOptions(text: string) {
+  const seen = new Set<string>();
+
+  return text.trim().split(/\s+/).filter((word) => {
+    const normalized = normalizeCaptionWord(word);
+    if (!normalized || seen.has(normalized)) return false;
+    seen.add(normalized);
+    return true;
+  });
+}
+
+function captionContainsWord(text: string, requestedWord: string) {
+  const normalizedRequested = normalizeCaptionWord(requestedWord);
+  return captionWordOptions(text).some(
+    (word) => normalizeCaptionWord(word) === normalizedRequested,
+  );
+}
+
+function CaptionCueEditor({
+  cue,
+  index,
+  onCommitText,
+  onFocusCue,
+  onSetEmphasis,
+}: {
+  cue: TranscriptCue;
+  index: number;
+  onCommitText: (cueId: string, text: string) => void;
+  onFocusCue: (cue: TranscriptCue) => void;
+  onSetEmphasis: (
+    cueId: string,
+    emphasizedWord: string | null | undefined,
+  ) => void;
+}) {
+  const [draft, setDraft] = useState(cue.text);
+  const [isDirty, setIsDirty] = useState(false);
+  const skipNextBlurRef = useRef(false);
+  const wordOptions = useMemo(() => captionWordOptions(draft), [draft]);
+  const selectedWord =
+    typeof cue.emphasizedWord === "string"
+      ? normalizeCaptionWord(cue.emphasizedWord)
+      : null;
+
+  const commitDraft = () => {
+    const nextText = draft.slice(0, 180);
+    onCommitText(cue.id, nextText);
+    setDraft(nextText);
+    setIsDirty(false);
+  };
+
+  const selectEmphasis = (
+    emphasizedWord: string | null | undefined,
+  ) => {
+    onFocusCue(cue);
+    onSetEmphasis(cue.id, emphasizedWord);
+  };
+
   return (
-    cues.find((cue) => time >= cue.start - 0.04 && time <= cue.end + 0.1)
-      ?.text || INVISIBLE_CAPTION
+    <div className="cue-editor">
+      <textarea
+        value={draft}
+        rows={2}
+        maxLength={180}
+        aria-label={`Edit caption ${index + 1}`}
+        onFocus={() => onFocusCue(cue)}
+        onBlur={() => {
+          if (skipNextBlurRef.current) {
+            skipNextBlurRef.current = false;
+            return;
+          }
+          commitDraft();
+        }}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setIsDirty(true);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            skipNextBlurRef.current = true;
+            setDraft(cue.text);
+            setIsDirty(false);
+            event.currentTarget.blur();
+          } else if (
+            event.key === "Enter" &&
+            (event.metaKey || event.ctrlKey)
+          ) {
+            event.preventDefault();
+            commitDraft();
+            skipNextBlurRef.current = true;
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      <div className="cue-editor-status" aria-live="polite">
+        <span>{isDirty ? "Unsaved changes" : "Saved"}</span>
+        <span>⌘/Ctrl + Enter to save · Esc to undo</span>
+      </div>
+      <div
+        className="cue-emphasis"
+        role="group"
+        aria-label={`Highlighted word for caption ${index + 1}`}
+      >
+        <span>Highlight</span>
+        <button
+          type="button"
+          className={cue.emphasizedWord === undefined ? "is-selected" : ""}
+          aria-pressed={cue.emphasizedWord === undefined}
+          onClick={() => selectEmphasis(undefined)}
+        >
+          Auto
+        </button>
+        <button
+          type="button"
+          className={cue.emphasizedWord === null ? "is-selected" : ""}
+          aria-pressed={cue.emphasizedWord === null}
+          onClick={() => selectEmphasis(null)}
+        >
+          None
+        </button>
+        {wordOptions.map((word) => {
+          const normalizedWord = normalizeCaptionWord(word);
+          const isSelected = selectedWord === normalizedWord;
+          return (
+            <button
+              type="button"
+              key={normalizedWord}
+              className={isSelected ? "is-selected" : ""}
+              aria-pressed={isSelected}
+              onClick={() => selectEmphasis(word)}
+            >
+              {word}
+            </button>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -542,11 +699,7 @@ export function VoiceStudio() {
     [transcriptCues],
   );
   const activeCueId = useMemo(
-    () =>
-      transcriptCues.find(
-        (cue) =>
-          currentTime >= cue.start - 0.04 && currentTime <= cue.end + 0.1,
-      )?.id ?? null,
+    () => cueAtTime(transcriptCues, currentTime)?.id ?? null,
     [currentTime, transcriptCues],
   );
   const selectedMotion =
@@ -1249,11 +1402,32 @@ export function VoiceStudio() {
 
   const updateTranscriptCue = useCallback((cueId: string, text: string) => {
     setTranscriptCues((currentCues) =>
-      currentCues.map((cue) =>
-        cue.id === cueId ? { ...cue, text: text.slice(0, 180) } : cue,
-      ),
+      currentCues.map((cue) => {
+        if (cue.id !== cueId) return cue;
+        const nextText = text.slice(0, 180);
+        const emphasizedWord =
+          typeof cue.emphasizedWord === "string" &&
+          !captionContainsWord(nextText, cue.emphasizedWord)
+            ? null
+            : cue.emphasizedWord;
+        return { ...cue, text: nextText, emphasizedWord };
+      }),
     );
   }, []);
+
+  const updateTranscriptCueEmphasis = useCallback(
+    (
+      cueId: string,
+      emphasizedWord: string | null | undefined,
+    ) => {
+      setTranscriptCues((currentCues) =>
+        currentCues.map((cue) =>
+          cue.id === cueId ? { ...cue, emphasizedWord } : cue,
+        ),
+      );
+    },
+    [],
+  );
 
   const seekToCue = useCallback((cue: TranscriptCue) => {
     const audio = audioRef.current;
@@ -1261,6 +1435,19 @@ export function VoiceStudio() {
     audio.currentTime = cue.start;
     setCurrentTime(cue.start);
   }, []);
+
+  const focusCueForEditing = useCallback(
+    (cue: TranscriptCue) => {
+      stopPlayback();
+      seekToCue(cue);
+    },
+    [seekToCue, stopPlayback],
+  );
+
+  const toggleTranscriptEditing = useCallback(() => {
+    stopPlayback();
+    setIsEditingTranscript((current) => !current);
+  }, [stopPlayback]);
 
   const retryTranscription = useCallback(() => {
     const file = sourceFileRef.current;
@@ -1439,6 +1626,9 @@ export function VoiceStudio() {
       const progress = mediaUrl
         ? Math.min(1, visualTime / Math.max(visualDuration, 0.1))
         : (visualTime % visualDuration) / visualDuration;
+      const activeCaptionCue = mediaUrl
+        ? cueAtTime(transcriptCues, visualTime)
+        : cueAtTime(demoCues, visualTime % demoDuration);
       const caption = isRecording
         ? "Listening to your voice…"
         : mediaUrl
@@ -1466,6 +1656,10 @@ export function VoiceStudio() {
               : "YOUR VOICE · IMPORTED AUDIO",
         title: sourceName,
         progress,
+        emphasizedWord:
+          isRecording || transcriptionState === "transcribing"
+            ? undefined
+            : activeCaptionCue?.emphasizedWord,
       });
 
       animationFrame = requestAnimationFrame(render);
@@ -1888,7 +2082,7 @@ export function VoiceStudio() {
                 <button
                   className="text-button"
                   type="button"
-                  onClick={() => setIsEditingTranscript((current) => !current)}
+                  onClick={toggleTranscriptEditing}
                 >
                   <Pencil size={12} />
                   {isEditingTranscript ? "Done editing" : "Edit captions"}
@@ -2009,15 +2203,12 @@ export function VoiceStudio() {
                         <span>{formatCueTime(cue.end)}</span>
                       </button>
                       {isEditingTranscript ? (
-                        <textarea
-                          value={cue.text}
-                          rows={2}
-                          maxLength={180}
-                          aria-label={`Edit caption ${index + 1}`}
-                          onFocus={() => seekToCue(cue)}
-                          onChange={(event) =>
-                            updateTranscriptCue(cue.id, event.target.value)
-                          }
+                        <CaptionCueEditor
+                          cue={cue}
+                          index={index}
+                          onCommitText={updateTranscriptCue}
+                          onFocusCue={focusCueForEditing}
+                          onSetEmphasis={updateTranscriptCueEmphasis}
                         />
                       ) : (
                         <button

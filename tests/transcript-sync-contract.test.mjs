@@ -121,11 +121,9 @@ test("TC-TRX-002 both uploaded and finalized recorded audio enter the transcript
 
 test("TC-TRX-003 canvas captions are selected from cue timestamps at media time", async () => {
   const source = await sourcePromise;
-  const selector = between(
-    source,
-    "function captionAtTime",
-    "function formatCueTime",
-  );
+  const selector = source.includes("function cueAtTime")
+    ? between(source, "function cueAtTime", "function normalizeCaptionWord")
+    : between(source, "function captionAtTime", "function formatCueTime");
   const canvasEffect = between(
     source,
     "useEffect(() => {\n    const canvas = canvasRef.current",
@@ -179,16 +177,40 @@ test("TC-TRX-004 manual subtitle corrections preserve each cue's timestamps", as
     /\{\s*\.\.\.\w+\s*,\s*text\s*[:,]/,
     "Editing must spread the existing cue and replace only text, preserving start/end",
   );
-  assert.match(
-    source,
-    /value=\{\s*(?:cue|caption)\.text\s*\}/,
-    "Generated cue text must be editable in the transcript surface",
-  );
-  assert.match(
-    source,
-    new RegExp(`onChange=\\{[\\s\\S]{0,220}${escapeRegExp(editor.name)}\\s*\\(`),
-    "Cue inputs must use the timing-preserving edit callback",
-  );
+  if (source.includes("function CaptionCueEditor")) {
+    const cueEditor = between(
+      source,
+      "function CaptionCueEditor",
+      "function formatCueTime",
+    );
+    assert.match(cueEditor, /useState\(\s*cue\.text\s*\)/);
+    assert.match(
+      cueEditor,
+      /<textarea[\s\S]{0,260}?value=\{\s*draft\s*\}/,
+      "Generated cue text must be editable through a stable local draft",
+    );
+    assert.match(
+      cueEditor,
+      /onCommitText\s*\(\s*cue\.id\s*,\s*nextText\s*\)/,
+      "The draft must commit by stable cue id",
+    );
+    assert.match(
+      source,
+      new RegExp(`onCommitText=\\{${escapeRegExp(editor.name)}\\}`),
+      "Cue inputs must commit through the timing-preserving edit callback",
+    );
+  } else {
+    assert.match(
+      source,
+      /value=\{\s*(?:cue|caption)\.text\s*\}/,
+      "Generated cue text must be editable in the transcript surface",
+    );
+    assert.match(
+      source,
+      new RegExp(`onChange=\\{[\\s\\S]{0,220}${escapeRegExp(editor.name)}\\s*\\(`),
+      "Cue inputs must use the timing-preserving edit callback",
+    );
+  }
 });
 
 test("TC-TRX-005 a stale transcription response cannot overwrite a newer source", async () => {

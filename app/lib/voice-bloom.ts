@@ -47,7 +47,12 @@ export interface RenderFrameOptions {
   currentPhrase?: string;
   caption?: string;
   transcript?: string;
-  emphasizedWord?: string;
+  /**
+   * Manual caption emphasis. `undefined` keeps automatic emphasis, while
+   * `null` or a blank string explicitly disables it. A non-blank value may be
+   * either one word or a contiguous phrase; surrounding punctuation is ignored.
+   */
+  emphasizedWord?: string | null;
   speaker?: string;
   title?: string;
   accent?: string;
@@ -921,29 +926,69 @@ function drawKineticQuote(
 }
 
 function normalizeWord(value: string): string {
-  return value.toLocaleLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u2010-\u2015]/g, "-")
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 }
 
-function pickEmphasizedWord(phrase: string, requested?: string): string {
-  const requestedWord = requested?.trim().split(/\s+/)[0];
-  if (requestedWord) return normalizeWord(requestedWord);
+function normalizedWordSequence(value: string): string[] {
+  return value
+    .trim()
+    .split(/\s+/)
+    .map(normalizeWord)
+    .filter(Boolean);
+}
 
+function findEmphasizedWordIndexes(
+  phrase: string,
+  requested: string | null | undefined,
+): Set<number> {
   const words = phrase.trim().split(/\s+/).filter(Boolean);
-  let best = "";
+  const searchableWords = words
+    .map((text, index) => ({ index, normalized: normalizeWord(text) }))
+    .filter((word) => Boolean(word.normalized));
+
+  // An explicit null or blank string means "no emphasis". Importantly, a
+  // manual value that is not present in this caption also stays unhighlighted
+  // instead of unexpectedly falling back to the automatic choice.
+  if (requested !== undefined) {
+    const requestedWords = normalizedWordSequence(requested ?? "");
+    const matchingIndexes = new Set<number>();
+    if (!requestedWords.length) return matchingIndexes;
+
+    for (
+      let start = 0;
+      start <= searchableWords.length - requestedWords.length;
+      start += 1
+    ) {
+      const matches = requestedWords.every(
+        (word, offset) => searchableWords[start + offset]?.normalized === word,
+      );
+      if (!matches) continue;
+      requestedWords.forEach((_, offset) => {
+        matchingIndexes.add(searchableWords[start + offset].index);
+      });
+    }
+    return matchingIndexes;
+  }
+
+  let bestIndex = -1;
   let score = -Infinity;
-  words.forEach((word, index) => {
-    const normalized = normalizeWord(word);
-    if (!normalized) return;
-    const contentBonus = STOP_WORDS.has(normalized) ? -8 : 0;
-    const lengthScore = Math.min(normalized.length, 14);
-    const centerBonus = 1 - Math.abs(index / Math.max(1, words.length - 1) - 0.5);
+  searchableWords.forEach((word, index) => {
+    const contentBonus = STOP_WORDS.has(word.normalized) ? -8 : 0;
+    const lengthScore = Math.min(word.normalized.length, 14);
+    const centerBonus =
+      1 - Math.abs(index / Math.max(1, searchableWords.length - 1) - 0.5);
     const candidateScore = lengthScore + contentBonus + centerBonus;
     if (candidateScore > score) {
       score = candidateScore;
-      best = normalized;
+      bestIndex = word.index;
     }
   });
-  return best;
+  return bestIndex >= 0 ? new Set([bestIndex]) : new Set();
 }
 
 function captionFont(weight: number, size: number) {
@@ -953,7 +998,7 @@ function captionFont(weight: number, size: number) {
 function makeCaptionLines(
   ctx: CanvasRenderingContext2D,
   phrase: string,
-  emphasizedWord: string,
+  emphasizedWordIndexes: ReadonlySet<number>,
   fontSize: number,
   maxWidth: number,
 ): CaptionLine[] {
@@ -962,8 +1007,8 @@ function makeCaptionLines(
     ctx.font = captionFont(560, fontSize);
     return ctx.measureText(" ").width;
   })();
-  const measured = rawWords.map((text) => {
-    const emphasized = normalizeWord(text) === emphasizedWord;
+  const measured = rawWords.map((text, index) => {
+    const emphasized = emphasizedWordIndexes.has(index);
     ctx.font = captionFont(emphasized ? 760 : 560, fontSize);
     return { text, emphasized, width: ctx.measureText(text).width };
   });
@@ -991,7 +1036,7 @@ function makeCaptionLines(
 function fitCaption(
   ctx: CanvasRenderingContext2D,
   phrase: string,
-  emphasizedWord: string,
+  emphasizedWordIndexes: ReadonlySet<number>,
   initialSize: number,
   minimumSize: number,
   maxWidth: number,
@@ -999,13 +1044,25 @@ function fitCaption(
   maxHeight: number,
 ) {
   let fontSize = initialSize;
-  let lines = makeCaptionLines(ctx, phrase, emphasizedWord, fontSize, maxWidth);
+  let lines = makeCaptionLines(
+    ctx,
+    phrase,
+    emphasizedWordIndexes,
+    fontSize,
+    maxWidth,
+  );
   while (
     fontSize > minimumSize &&
     (lines.length > maxLines || lines.length * fontSize * 1.3 > maxHeight)
   ) {
     fontSize -= Math.max(1, initialSize * 0.025);
-    lines = makeCaptionLines(ctx, phrase, emphasizedWord, fontSize, maxWidth);
+    lines = makeCaptionLines(
+      ctx,
+      phrase,
+      emphasizedWordIndexes,
+      fontSize,
+      maxWidth,
+    );
   }
   return { fontSize, lines };
 }
@@ -1015,13 +1072,16 @@ function drawCaption(
   width: number,
   height: number,
   phrase: string,
-  requestedEmphasis: string | undefined,
+  requestedEmphasis: string | null | undefined,
   style: VisualStyle,
   palette: Palette,
 ) {
   const unit = Math.min(width, height);
   const portrait = height > width * 1.18;
-  const emphasizedWord = pickEmphasizedWord(phrase, requestedEmphasis);
+  const emphasizedWordIndexes = findEmphasizedWordIndexes(
+    phrase,
+    requestedEmphasis,
+  );
   const initialSize = unit * (style === "quote" ? 0.073 : style === "editorial" ? 0.048 : 0.052);
   const minimumSize = Math.max(14, unit * (style === "quote" ? 0.041 : 0.032));
   const maxWidth = width * (portrait ? 0.84 : style === "quote" ? 0.72 : 0.69);
@@ -1030,7 +1090,7 @@ function drawCaption(
   const { fontSize, lines } = fitCaption(
     ctx,
     phrase,
-    emphasizedWord,
+    emphasizedWordIndexes,
     initialSize,
     minimumSize,
     maxWidth,
