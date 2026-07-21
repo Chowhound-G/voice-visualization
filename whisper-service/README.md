@@ -47,13 +47,20 @@ cp cpu.env.example .env.cpu
 ```
 
 The launcher defaults to `WHISPER_DEVICE=cpu`, `WHISPER_COMPUTE_TYPE=int8`, and
-the `small` model. CPU threads, VAD, CORS, and the optional API key can be
-changed in `.env.cpu`. Launcher settings can be overridden for one run; for
-example, use `tiny` for the quickest first test or select another port:
+the `small` model. Local CPU uploads default to 512 MB so that long podcast
+recordings are accepted. CPU threads, VAD, CORS, the upload limit, and the
+optional API key can be changed in `.env.cpu`. Launcher settings can be
+overridden for one run; for example, use `tiny` for the quickest first test,
+select another port, or allow a larger local upload:
 
 ```bash
 WHISPER_MODEL=tiny WHISPER_PORT=8001 ./run-local-cpu.sh
+MAX_UPLOAD_MB=1024 ./run-local-cpu.sh
 ```
+
+The 512 MB default applies only to `run-local-cpu.sh`. Docker and remote
+deployments retain the service's safer 100 MB default unless `MAX_UPLOAD_MB` is
+set explicitly.
 
 On an Apple Silicon Mac, the default remains CPU inference—faster-whisper does
 not use Metal through this path. `tiny` or `base` is useful for a faster trial;
@@ -156,7 +163,7 @@ Copy `.env.example` to `.env` and change values as needed.
 | `WHISPER_CPU_THREADS` | `0` | CTranslate2 CPU threads; `0` lets it choose |
 | `WHISPER_NUM_WORKERS` | `1` | CTranslate2 inference workers |
 | `MAX_CONCURRENT_TRANSCRIPTIONS` | `1` | Parallel requests admitted to inference |
-| `MAX_UPLOAD_MB` | `100` | Per-upload size limit |
+| `MAX_UPLOAD_MB` | `100` (`512` via local CPU launcher) | Per-upload size limit |
 | `WHISPER_DOWNLOAD_ROOT` | unset | Persistent model directory |
 | `WHISPER_LOCAL_FILES_ONLY` | `false` | Refuse model network downloads when `true` |
 | `WHISPER_TEMP_DIR` | system temp | Temporary upload directory |

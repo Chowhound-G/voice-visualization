@@ -172,3 +172,37 @@ test("TC-WHISPER-SVC-005 browser posts audio to a configurable standalone servic
   assert.match(studio, /localStorage\.setItem\(\s*WHISPER_SERVICE_STORAGE_KEY/);
   assert.match(studio, /localStorage\.getItem\(\s*WHISPER_SERVICE_STORAGE_KEY/);
 });
+
+test("TC-WHISPER-SVC-006 health reports the effective upload limit to the studio", async () => {
+  const [main, studio] = await Promise.all([mainPromise, studioPromise]);
+  const healthModelStart = main.indexOf("class HealthResponse");
+  const healthEndpointStart = main.indexOf('@app.get("/health"');
+
+  assert.notEqual(healthModelStart, -1, "Missing health response model");
+  assert.notEqual(healthEndpointStart, -1, "Missing health endpoint");
+
+  const healthModel = main.slice(
+    healthModelStart,
+    main.indexOf("\n\nclass ", healthModelStart + 1),
+  );
+  const healthEndpoint = main.slice(
+    healthEndpointStart,
+    main.indexOf("\n\nasync def ", healthEndpointStart + 1),
+  );
+
+  assert.match(healthModel, /max_upload_mb\s*:\s*int/);
+  assert.match(
+    healthEndpoint,
+    /max_upload_mb\s*=\s*settings\.max_upload_bytes\s*\/\/\s*\(\s*1024\s*\*\s*1024\s*\)/,
+    "Health must return the configured limit, including local overrides",
+  );
+  assert.match(
+    studio,
+    /interface\s+WhisperServiceHealth[\s\S]{0,320}max_upload_mb\?\s*:\s*number/,
+  );
+  assert.match(
+    studio,
+    /whisperServiceHealth\?\.max_upload_mb[\s\S]{0,180}up to \$\{whisperServiceHealth\.max_upload_mb\} MB/,
+    "The connection status must show users the effective upload ceiling",
+  );
+});

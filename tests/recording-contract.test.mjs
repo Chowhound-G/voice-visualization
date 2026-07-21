@@ -295,3 +295,60 @@ test("TC-REC-009 audio decode failures are surfaced by the player", async () => 
   assert.match(audioElement, /setError\s*\(/);
   assert.match(audioElement, /play|decode|audio/i);
 });
+
+test("TC-REC-010 recorded WAV is genuinely resampled to 16 kHz mono PCM", async () => {
+  const source = await sourcePromise;
+  const resampler = between(
+    source,
+    "async function resampleRecordingForWhisper",
+    "async function normalizeRecordingAsWave",
+  );
+  const normalizer = between(
+    source,
+    "async function normalizeRecordingAsWave",
+    "function getSupportedVideoMimeType",
+  );
+  const encoder = between(
+    source,
+    "function encodeAudioBufferAsWave",
+    "async function resampleRecordingForWhisper",
+  );
+
+  assert.match(
+    source,
+    /const\s+WHISPER_RECORDING_SAMPLE_RATE\s*=\s*16_?000\b/,
+    "Whisper recordings must have one canonical 16 kHz sample rate",
+  );
+  assert.match(
+    resampler,
+    /new\s+OfflineAudioContext\s*\(\s*1\s*,[\s\S]*?WHISPER_RECORDING_SAMPLE_RATE\s*,?\s*\)/,
+    "The decoded recording must be rendered as one 16 kHz channel",
+  );
+  assert.match(
+    resampler,
+    /audioBuffer\.duration\s*\*\s*WHISPER_RECORDING_SAMPLE_RATE/,
+    "The resampled frame count must preserve the decoded duration",
+  );
+  assert.match(resampler, /offlineContext\.startRendering\s*\(\s*\)/);
+  assert.match(
+    normalizer,
+    /await\s+resampleRecordingForWhisper\s*\(\s*decodedAudio\s*\)[\s\S]*encodeAudioBufferAsWave\s*\(\s*\w+\s*\)/,
+    "The WAV encoder must receive the rendered 16 kHz mono buffer",
+  );
+
+  assert.match(
+    encoder,
+    /setUint16\s*\(\s*22\s*,\s*1\s*,\s*true\s*\)/,
+    "The WAV header must declare one channel",
+  );
+  assert.match(
+    encoder,
+    /setUint32\s*\(\s*24\s*,\s*audioBuffer\.sampleRate\s*,\s*true\s*\)/,
+    "The WAV header sample rate must come from the resampled buffer",
+  );
+  assert.match(
+    encoder,
+    /setUint16\s*\(\s*34\s*,\s*16\s*,\s*true\s*\)/,
+    "The WAV payload must remain 16-bit PCM",
+  );
+});

@@ -25,6 +25,10 @@ const studioPromise = readFile(
   new URL("../app/VoiceStudio.tsx", import.meta.url),
   "utf8",
 );
+const cpuEnvExamplePromise = readFile(
+  new URL("../whisper-service/cpu.env.example", import.meta.url),
+  "utf8",
+);
 
 test("TC-CPU-001 local startup script is executable, valid shell, and infrastructure-free", async () => {
   const [script, scriptStat] = await Promise.all([
@@ -116,4 +120,32 @@ test("TC-CPU-005 studio defaults to the loopback service", async () => {
     /process\.env\.NEXT_PUBLIC_WHISPER_SERVICE_URL(?:\?\.trim\(\))?\s*(?:\?\?|\|\|)\s*["']http:\/\/127\.0\.0\.1:8000["']/,
   );
   assert.doesNotMatch(studio, /OPENAI_API_KEY|api\.openai\.com/i);
+});
+
+test("TC-CPU-006 local CPU launcher defaults to 512 MB without defeating overrides", async () => {
+  const [script, cpuEnvExample] = await Promise.all([
+    scriptPromise,
+    cpuEnvExamplePromise,
+  ]);
+
+  assert.match(
+    script,
+    /(?:export\s+)?MAX_UPLOAD_MB\s*=\s*["']?(?:\$\{MAX_UPLOAD_MB:-512\}|512)["']?/,
+    "The local CPU launcher must raise its default upload limit to 512 MB",
+  );
+  assert.match(
+    script,
+    /\$\{MAX_UPLOAD_MB(?::-512|\+x)\}/,
+    "An explicitly supplied MAX_UPLOAD_MB value must take precedence",
+  );
+  assert.match(
+    script,
+    /grep[\s\S]{0,180}MAX_UPLOAD_MB[\s\S]{0,260}(?:export\s+)?MAX_UPLOAD_MB\s*=\s*["']?512/,
+    "A MAX_UPLOAD_MB value in .env.cpu must also take precedence over the launcher default",
+  );
+  assert.match(
+    cpuEnvExample,
+    /^MAX_UPLOAD_MB=512\s*$/m,
+    "The local CPU environment example must match the launcher's 512 MB default",
+  );
 });

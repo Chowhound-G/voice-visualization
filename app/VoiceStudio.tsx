@@ -97,6 +97,7 @@ const WHISPER_SERVICE_KEY_STORAGE_KEY = "living-transcript-whisper-key";
 const MIN_RECORDING_PEAK = 0.005;
 const MIN_RECORDING_RMS = 0.001;
 const MIN_RECORDING_SPEECH_RATIO = 0.06;
+const WHISPER_RECORDING_SAMPLE_RATE = 16_000;
 const CONFIGURED_WHISPER_SERVICE_URL =
   process.env.NEXT_PUBLIC_WHISPER_SERVICE_URL?.trim() ||
   "http://127.0.0.1:8000";
@@ -381,6 +382,24 @@ function encodeAudioBufferAsWave(audioBuffer: AudioBuffer) {
   };
 }
 
+async function resampleRecordingForWhisper(audioBuffer: AudioBuffer) {
+  const outputFrameCount = Math.max(
+    1,
+    Math.round(audioBuffer.duration * WHISPER_RECORDING_SAMPLE_RATE),
+  );
+  const offlineContext = new OfflineAudioContext(
+    1,
+    outputFrameCount,
+    WHISPER_RECORDING_SAMPLE_RATE,
+  );
+  const source = offlineContext.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(offlineContext.destination);
+  source.start();
+
+  return offlineContext.startRendering();
+}
+
 async function normalizeRecordingAsWave(
   recordingBlob: Blob,
   audioContext: AudioContext,
@@ -395,13 +414,14 @@ async function normalizeRecordingAsWave(
     throw new Error("The recording contains no decodable audio frames.");
   }
 
-  const { blob, peak, rms } = encodeAudioBufferAsWave(decodedAudio);
+  const whisperAudio = await resampleRecordingForWhisper(decodedAudio);
+  const { blob, peak, rms } = encodeAudioBufferAsWave(whisperAudio);
   return {
     file: new File([blob], "voice-recording.wav", {
       type: "audio/wav",
       lastModified: Date.now(),
     }),
-    duration: decodedAudio.duration,
+    duration: whisperAudio.duration,
     peak,
     rms,
   };

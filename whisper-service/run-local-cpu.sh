@@ -30,6 +30,14 @@ WHISPER_HOST="${WHISPER_HOST:-127.0.0.1}"
 WHISPER_PORT="${WHISPER_PORT:-8000}"
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 
+cpu_env_file="$service_dir/.env.cpu"
+if [[ -z "${MAX_UPLOAD_MB+x}" ]]; then
+  if [[ ! -f "$cpu_env_file" ]] ||
+    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MAX_UPLOAD_MB[[:space:]]*=' "$cpu_env_file"; then
+    export MAX_UPLOAD_MB=512
+  fi
+fi
+
 case "$WHISPER_HOST" in
   127.0.0.1 | localhost | ::1) ;;
   *)
@@ -98,8 +106,8 @@ fi
 mkdir -p "$WHISPER_DOWNLOAD_ROOT" "$WHISPER_TEMP_DIR"
 
 set --
-if [[ -f "$service_dir/.env.cpu" ]]; then
-  set -- --env-file "$service_dir/.env.cpu"
+if [[ -f "$cpu_env_file" ]]; then
+  set -- --env-file "$cpu_env_file"
 fi
 
 echo "Starting the CPU transcription service at http://$WHISPER_HOST:$WHISPER_PORT"
