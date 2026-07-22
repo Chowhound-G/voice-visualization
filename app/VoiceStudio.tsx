@@ -312,82 +312,73 @@ function captionContainsWord(text: string, requestedWord: string) {
 function CaptionCueEditor({
   cue,
   index,
-  onCommitText,
-  onFocusCue,
-  onSetEmphasis,
+  onCancel,
+  onSave,
 }: {
   cue: TranscriptCue;
   index: number;
-  onCommitText: (cueId: string, text: string) => void;
-  onFocusCue: (cue: TranscriptCue) => void;
-  onSetEmphasis: (
+  onCancel: () => void;
+  onSave: (
     cueId: string,
+    text: string,
     emphasizedWord: string | null | undefined,
   ) => void;
 }) {
   const [draft, setDraft] = useState(cue.text);
-  const [isDirty, setIsDirty] = useState(false);
-  const skipNextBlurRef = useRef(false);
+  const [draftEmphasis, setDraftEmphasis] = useState(cue.emphasizedWord);
   const wordOptions = useMemo(() => captionWordOptions(draft), [draft]);
   const selectedWord =
-    typeof cue.emphasizedWord === "string"
-      ? normalizeCaptionWord(cue.emphasizedWord)
+    typeof draftEmphasis === "string"
+      ? normalizeCaptionWord(draftEmphasis)
       : null;
+  const isDirty =
+    draft !== cue.text || draftEmphasis !== cue.emphasizedWord;
 
-  const commitDraft = () => {
+  const saveDraft = () => {
     const nextText = draft.slice(0, 180);
-    onCommitText(cue.id, nextText);
-    setDraft(nextText);
-    setIsDirty(false);
-  };
-
-  const selectEmphasis = (
-    emphasizedWord: string | null | undefined,
-  ) => {
-    onFocusCue(cue);
-    onSetEmphasis(cue.id, emphasizedWord);
+    const nextEmphasis =
+      typeof draftEmphasis === "string" &&
+      !captionContainsWord(nextText, draftEmphasis)
+        ? null
+        : draftEmphasis;
+    onSave(cue.id, nextText, nextEmphasis);
   };
 
   return (
     <div className="cue-editor">
       <textarea
+        autoFocus
         value={draft}
-        rows={2}
+        rows={3}
         maxLength={180}
+        spellCheck
         aria-label={`Edit caption ${index + 1}`}
-        onFocus={() => onFocusCue(cue)}
-        onBlur={() => {
-          if (skipNextBlurRef.current) {
-            skipNextBlurRef.current = false;
-            return;
-          }
-          commitDraft();
-        }}
         onChange={(event) => {
-          setDraft(event.target.value);
-          setIsDirty(true);
+          const nextText = event.target.value;
+          setDraft(nextText);
+          setDraftEmphasis((currentEmphasis) =>
+            typeof currentEmphasis === "string" &&
+            !captionContainsWord(nextText, currentEmphasis)
+              ? null
+              : currentEmphasis,
+          );
         }}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
-            skipNextBlurRef.current = true;
-            setDraft(cue.text);
-            setIsDirty(false);
-            event.currentTarget.blur();
+            onCancel();
           } else if (
             event.key === "Enter" &&
             (event.metaKey || event.ctrlKey)
           ) {
             event.preventDefault();
-            commitDraft();
-            skipNextBlurRef.current = true;
-            event.currentTarget.blur();
+            saveDraft();
           }
         }}
       />
       <div className="cue-editor-status" aria-live="polite">
-        <span>{isDirty ? "Unsaved changes" : "Saved"}</span>
-        <span>⌘/Ctrl + Enter to save · Esc to undo</span>
+        <span>{isDirty ? "Unsaved changes" : "Ready to edit"}</span>
+        <span>⌘/Ctrl + Enter to save · Esc to cancel</span>
       </div>
       <div
         className="cue-emphasis"
@@ -397,17 +388,17 @@ function CaptionCueEditor({
         <span>Highlight</span>
         <button
           type="button"
-          className={cue.emphasizedWord === undefined ? "is-selected" : ""}
-          aria-pressed={cue.emphasizedWord === undefined}
-          onClick={() => selectEmphasis(undefined)}
+          className={draftEmphasis === undefined ? "is-selected" : ""}
+          aria-pressed={draftEmphasis === undefined}
+          onClick={() => setDraftEmphasis(undefined)}
         >
           Auto
         </button>
         <button
           type="button"
-          className={cue.emphasizedWord === null ? "is-selected" : ""}
-          aria-pressed={cue.emphasizedWord === null}
-          onClick={() => selectEmphasis(null)}
+          className={draftEmphasis === null ? "is-selected" : ""}
+          aria-pressed={draftEmphasis === null}
+          onClick={() => setDraftEmphasis(null)}
         >
           None
         </button>
@@ -420,12 +411,20 @@ function CaptionCueEditor({
               key={normalizedWord}
               className={isSelected ? "is-selected" : ""}
               aria-pressed={isSelected}
-              onClick={() => selectEmphasis(word)}
+              onClick={() => setDraftEmphasis(word)}
             >
               {word}
             </button>
           );
         })}
+      </div>
+      <div className="cue-editor-actions">
+        <button type="button" className="cue-cancel-button" onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="button" className="cue-save-button" onClick={saveDraft}>
+          <Check size={12} aria-hidden="true" /> Save caption
+        </button>
       </div>
     </div>
   );
@@ -647,7 +646,7 @@ export function VoiceStudio() {
     "Not checked yet",
   );
   const [showWhisperService, setShowWhisperService] = useState(false);
-  const [isEditingTranscript, setIsEditingTranscript] = useState(false);
+  const [editingCueId, setEditingCueId] = useState<string | null>(null);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [sourceName, setSourceName] = useState("Sample thought");
   const [sourceKind, setSourceKind] = useState<"demo" | "upload" | "recording">(
@@ -917,7 +916,7 @@ export function VoiceStudio() {
       message: "Sending audio to your Whisper service",
       detail: new URL(whisperServiceUrl).host,
     });
-    setIsEditingTranscript(false);
+    setEditingCueId(null);
     setExportNotice(null);
     setTranscriptionState("transcribing");
     setWhisperServiceState("checking");
@@ -1132,7 +1131,7 @@ export function VoiceStudio() {
       setTranscriptionError(null);
       setTranscriptionLanguage(null);
       setTranscriptionBackend(null);
-      setIsEditingTranscript(false);
+      setEditingCueId(null);
 
       const mimeType = getSupportedAudioMimeType();
       const recorder = mimeType
@@ -1393,37 +1392,37 @@ export function VoiceStudio() {
       message: "Preparing Whisper transcription",
       detail: "Waiting for audio",
     });
-    setIsEditingTranscript(false);
+    setEditingCueId(null);
     setIsRequestingMic(false);
     setIsFinalizingRecording(false);
     setExportState("idle");
     setExportNotice(null);
   }, [stopPlayback, stopRecording]);
 
-  const updateTranscriptCue = useCallback((cueId: string, text: string) => {
-    setTranscriptCues((currentCues) =>
-      currentCues.map((cue) => {
-        if (cue.id !== cueId) return cue;
-        const nextText = text.slice(0, 180);
-        const emphasizedWord =
-          typeof cue.emphasizedWord === "string" &&
-          !captionContainsWord(nextText, cue.emphasizedWord)
-            ? null
-            : cue.emphasizedWord;
-        return { ...cue, text: nextText, emphasizedWord };
-      }),
-    );
-  }, []);
-
-  const updateTranscriptCueEmphasis = useCallback(
+  const saveTranscriptCue = useCallback(
     (
       cueId: string,
+      text: string,
       emphasizedWord: string | null | undefined,
     ) => {
+      const nextText = text.slice(0, 180);
+      const nextEmphasis =
+        typeof emphasizedWord === "string" &&
+        !captionContainsWord(nextText, emphasizedWord)
+          ? null
+          : emphasizedWord;
       setTranscriptCues((currentCues) =>
         currentCues.map((cue) =>
-          cue.id === cueId ? { ...cue, emphasizedWord } : cue,
+          cue.id === cueId
+            ? { ...cue, text: nextText, emphasizedWord: nextEmphasis }
+            : cue,
         ),
+      );
+      setEditingCueId((currentCueId) =>
+        currentCueId === cueId ? null : currentCueId,
+      );
+      setExportNotice(
+        "Caption saved. The preview and exported video now use your edit.",
       );
     },
     [],
@@ -1436,18 +1435,19 @@ export function VoiceStudio() {
     setCurrentTime(cue.start);
   }, []);
 
-  const focusCueForEditing = useCallback(
+  const openTranscriptCueEditor = useCallback(
     (cue: TranscriptCue) => {
       stopPlayback();
       seekToCue(cue);
+      setEditingCueId(cue.id);
+      setExportNotice(null);
     },
     [seekToCue, stopPlayback],
   );
 
-  const toggleTranscriptEditing = useCallback(() => {
-    stopPlayback();
-    setIsEditingTranscript((current) => !current);
-  }, [stopPlayback]);
+  const cancelTranscriptCueEditing = useCallback(() => {
+    setEditingCueId(null);
+  }, []);
 
   const retryTranscription = useCallback(() => {
     const file = sourceFileRef.current;
@@ -2082,10 +2082,19 @@ export function VoiceStudio() {
                 <button
                   className="text-button"
                   type="button"
-                  onClick={toggleTranscriptEditing}
+                  onClick={() => {
+                    if (editingCueId) {
+                      cancelTranscriptCueEditing();
+                      return;
+                    }
+                    const cue =
+                      cueAtTime(transcriptCues, currentTime) ??
+                      transcriptCues[0];
+                    if (cue) openTranscriptCueEditor(cue);
+                  }}
                 >
                   <Pencil size={12} />
-                  {isEditingTranscript ? "Done editing" : "Edit captions"}
+                  {editingCueId ? "Cancel edit" : "Edit captions"}
                 </button>
               ) : (
                 <span>
@@ -2184,17 +2193,20 @@ export function VoiceStudio() {
             {transcriptionState === "ready" && transcriptCues.length > 0 && (
               <>
                 <div
-                  className={`caption-timeline ${isEditingTranscript ? "is-editing" : ""}`}
+                  className={`caption-timeline ${editingCueId ? "is-editing" : ""}`}
                   aria-label="Synced subtitle cues"
                 >
                   {transcriptCues.map((cue, index) => (
                     <div
-                      className={`caption-cue ${activeCueId === cue.id ? "is-active" : ""}`}
+                      className={`caption-cue ${activeCueId === cue.id ? "is-active" : ""} ${editingCueId === cue.id ? "is-editing" : ""}`}
                       key={cue.id}
                     >
                       <button
                         className="cue-time"
                         type="button"
+                        disabled={
+                          editingCueId !== null && editingCueId !== cue.id
+                        }
                         onClick={() => seekToCue(cue)}
                         aria-label={`Jump to caption ${index + 1} at ${formatCueTime(cue.start)}`}
                       >
@@ -2202,21 +2214,27 @@ export function VoiceStudio() {
                         <i aria-hidden="true" />
                         <span>{formatCueTime(cue.end)}</span>
                       </button>
-                      {isEditingTranscript ? (
+                      {editingCueId === cue.id ? (
                         <CaptionCueEditor
                           cue={cue}
                           index={index}
-                          onCommitText={updateTranscriptCue}
-                          onFocusCue={focusCueForEditing}
-                          onSetEmphasis={updateTranscriptCueEmphasis}
+                          onCancel={cancelTranscriptCueEditing}
+                          onSave={saveTranscriptCue}
                         />
                       ) : (
                         <button
                           className="cue-text"
                           type="button"
-                          onClick={() => seekToCue(cue)}
+                          disabled={editingCueId !== null}
+                          onClick={() => openTranscriptCueEditor(cue)}
+                          aria-label={`Edit caption ${index + 1}`}
                         >
-                          {cue.text || <em>Empty caption</em>}
+                          <span className="cue-text-copy">
+                            {cue.text || <em>Empty caption</em>}
+                          </span>
+                          <span className="cue-edit-hint" aria-hidden="true">
+                            <Pencil size={10} /> Edit
+                          </span>
                         </button>
                       )}
                     </div>

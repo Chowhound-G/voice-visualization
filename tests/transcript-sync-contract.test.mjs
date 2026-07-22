@@ -164,18 +164,18 @@ test("TC-TRX-003 canvas captions are selected from cue timestamps at media time"
 
 test("TC-TRX-004 manual subtitle corrections preserve each cue's timestamps", async () => {
   const source = await sourcePromise;
-  const editor = topLevelCallback(
+  const saver = topLevelCallback(
     source,
-    /(?:update|edit).*cue|cue.*(?:update|edit)/i,
-    "cue-text edit",
+    /save.*(?:transcript|caption)?.*cue|save.*cue/i,
+    "cue save",
   );
 
-  assert.match(editor.block, /set(?:Transcript|Caption)Cues\s*\(/);
-  assert.match(editor.block, /\.map\s*\(/);
+  assert.match(saver.block, /set(?:Transcript|Caption)Cues\s*\(/);
+  assert.match(saver.block, /\.map\s*\(/);
   assert.match(
-    editor.block,
+    saver.block,
     /\{\s*\.\.\.\w+\s*,\s*text\s*[:,]/,
-    "Editing must spread the existing cue and replace only text, preserving start/end",
+    "Saving must spread the existing cue and replace text without replacing timing",
   );
   if (source.includes("function CaptionCueEditor")) {
     const cueEditor = between(
@@ -191,13 +191,13 @@ test("TC-TRX-004 manual subtitle corrections preserve each cue's timestamps", as
     );
     assert.match(
       cueEditor,
-      /onCommitText\s*\(\s*cue\.id\s*,\s*nextText\s*\)/,
-      "The draft must commit by stable cue id",
+      /onSave\s*\(\s*cue\.id\s*,\s*nextText\s*,\s*nextEmphasis\s*\)/,
+      "The draft must save by stable cue id",
     );
     assert.match(
       source,
-      new RegExp(`onCommitText=\\{${escapeRegExp(editor.name)}\\}`),
-      "Cue inputs must commit through the timing-preserving edit callback",
+      new RegExp(`onSave=\\{${escapeRegExp(saver.name)}\\}`),
+      "Cue inputs must use the timing-preserving save callback",
     );
   } else {
     assert.match(

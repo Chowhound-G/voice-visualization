@@ -50,28 +50,28 @@ const emphasisField = String.raw`(?:emphasizedWord|highlightedWord|highlightWord
 
 test("TC-CAP-EDIT-001 controlled caption edits keep cue identity and timestamps stable", async () => {
   const source = await studioSourcePromise;
-  const editor = topLevelCallback(
+  const saver = topLevelCallback(
     source,
-    /(?:update|edit).*cue|cue.*(?:update|edit)/i,
-    "cue-text edit",
+    /save.*(?:transcript|caption)?.*cue|save.*cue/i,
+    "atomic cue save",
   );
 
-  assert.match(editor.block, /set(?:Transcript|Caption)Cues\s*\(\s*\(\w+\)\s*=>/);
-  assert.match(editor.block, /\.map\s*\(/);
+  assert.match(saver.block, /set(?:Transcript|Caption)Cues\s*\(\s*\(\w+\)\s*=>/);
+  assert.match(saver.block, /\.map\s*\(/);
   assert.match(
-    editor.block,
+    saver.block,
     /\{\s*\.\.\.\w+\s*,[\s\S]*?\btext\s*:/,
-    "The edit must copy the existing cue and replace its text",
+    "Saving must copy the existing cue and replace its text",
   );
   assert.doesNotMatch(
-    editor.block,
+    saver.block,
     /\b(?:start|end)\s*:/,
-    "Typing must never recalculate or overwrite cue timestamps",
+    "Saving must never recalculate or overwrite cue timestamps",
   );
   assert.doesNotMatch(
-    editor.block,
+    saver.block,
     /transcribeAudio\s*\(|buildTimedCues\s*\(/,
-    "Typing must not restart transcription or rebuild cue timing",
+    "Saving must not restart transcription or rebuild cue timing",
   );
   const editorComponent = between(
     source,
@@ -86,16 +86,15 @@ test("TC-CAP-EDIT-001 controlled caption edits keep cue identity and timestamps 
   );
   assert.match(editorComponent, /<textarea[\s\S]{0,260}?value=\{\s*draft\s*\}/);
   assert.match(editorComponent, /onChange=\{[\s\S]{0,140}?setDraft\s*\(/);
-  assert.match(editorComponent, /onBlur=\{[\s\S]{0,180}?commitDraft\s*\(/);
   assert.match(
     editorComponent,
-    /onCommitText\s*\(\s*cue\.id\s*,\s*nextText\s*\)/,
-    "Committing the draft must update the same cue by its stable id",
+    /onSave\s*\(\s*cue\.id\s*,\s*nextText\s*,\s*nextEmphasis\s*\)/,
+    "Saving must submit text and emphasis together for the stable cue id",
   );
   assert.match(
     source,
-    new RegExp(`onCommitText=\\{${escapeRegExp(editor.name)}\\}`),
-    "The cue editor must commit through the timing-preserving update callback",
+    new RegExp(`onSave=\\{${escapeRegExp(saver.name)}\\}`),
+    "The cue editor must use the timing-preserving save callback",
   );
 });
 
@@ -106,43 +105,32 @@ test("TC-CAP-EDIT-002 Escape cancels the draft, while Ctrl/Cmd+Enter saves exact
     "function CaptionCueEditor",
     "function formatCueTime",
   );
-  const blurHandler = between(
-    editorComponent,
-    "onBlur={() => {",
-    "onChange={(event) => {",
-  );
   const escapeBranch = between(
     editorComponent,
     'if (event.key === "Escape")',
     "} else if (",
   );
 
-  assert.match(editorComponent, /const\s+skipNextBlurRef\s*=\s*useRef\(false\)/);
-  const skipCheckIndex = blurHandler.indexOf("skipNextBlurRef.current");
-  const resetSkipIndex = blurHandler.indexOf("skipNextBlurRef.current = false");
-  const earlyReturnIndex = blurHandler.indexOf("return;");
-  const blurCommitIndex = blurHandler.indexOf("commitDraft()");
-  assert.ok(
-    skipCheckIndex >= 0 &&
-      resetSkipIndex >= skipCheckIndex &&
-      earlyReturnIndex > resetSkipIndex &&
-      blurCommitIndex > earlyReturnIndex,
-    "Blur must consume the skip flag before it can commit a draft",
-  );
-
-  assert.match(escapeBranch, /skipNextBlurRef\.current\s*=\s*true/);
-  assert.match(escapeBranch, /setDraft\(\s*cue\.text\s*\)/);
-  assert.match(escapeBranch, /\.blur\(\)/);
+  assert.match(editorComponent, /onCancel\s*:\s*\(\)\s*=>\s*void/);
+  assert.match(editorComponent, /onSave\s*:\s*\(/);
+  assert.match(escapeBranch, /onCancel\(\)/);
   assert.doesNotMatch(
     escapeBranch,
-    /commitDraft\s*\(/,
-    "Escape must restore the saved cue instead of committing the draft",
+    /saveDraft\s*\(/,
+    "Escape must cancel instead of saving the draft",
   );
 
   assert.match(
     editorComponent,
-    /event\.key\s*===\s*["']Enter["'][\s\S]{0,180}?event\.metaKey\s*\|\|\s*event\.ctrlKey[\s\S]{0,240}?commitDraft\(\)[\s\S]{0,140}?skipNextBlurRef\.current\s*=\s*true[\s\S]{0,140}?\.blur\(\)/,
-    "Ctrl/Cmd+Enter must save, then suppress the blur-triggered duplicate commit",
+    /event\.key\s*===\s*["']Enter["'][\s\S]{0,180}?event\.metaKey\s*\|\|\s*event\.ctrlKey[\s\S]{0,220}?saveDraft\(\)/,
+    "Ctrl/Cmd+Enter must explicitly save the draft",
+  );
+  assert.match(editorComponent, />\s*Cancel\s*</);
+  assert.match(editorComponent, />\s*(?:<[^>]+>\s*)?Save caption\s*</);
+  assert.doesNotMatch(
+    editorComponent,
+    /onBlur=/,
+    "Moving focus must not silently commit or discard a caption",
   );
 });
 
@@ -200,16 +188,16 @@ test("TC-CAP-HIGHLIGHT-001 each timed cue owns an explicit manual highlight sele
     new RegExp(`${emphasisField}\\??\\s*:\\s*string\\s*\\|\\s*null`),
     "A highlight belongs to its cue and needs an explicit null (no highlight) state",
   );
-  assert.match(source, /\bemphasizedWord\s*===\s*undefined[\s\S]{0,180}>\s*Auto\s*</);
-  assert.match(source, /\bemphasizedWord\s*===\s*null[\s\S]{0,180}>\s*None\s*</);
+  assert.match(source, /\bdraftEmphasis\s*===\s*undefined[\s\S]{0,180}>\s*Auto\s*</);
+  assert.match(source, /\bdraftEmphasis\s*===\s*null[\s\S]{0,180}>\s*None\s*</);
 });
 
 test("TC-CAP-HIGHLIGHT-002 English words can be selected per cue and the selection can be cleared", async () => {
   const source = await studioSourcePromise;
-  const highlighter = topLevelCallback(
+  const saver = topLevelCallback(
     source,
-    /(?:highlight|emphasi)/i,
-    "cue-highlight edit",
+    /save.*(?:transcript|caption)?.*cue|save.*cue/i,
+    "atomic cue save",
   );
   const editorComponent = between(
     source,
@@ -217,46 +205,24 @@ test("TC-CAP-HIGHLIGHT-002 English words can be selected per cue and the selecti
     "function formatCueTime",
   );
 
-  assert.match(highlighter.block, /set(?:Transcript|Caption)Cues\s*\(/);
-  assert.match(highlighter.block, /\.map\s*\(/);
-  assert.match(highlighter.block, /\.\.\.\w+/);
-  assert.match(highlighter.block, new RegExp(`${emphasisField}\\s*:`));
+  assert.match(saver.block, /set(?:Transcript|Caption)Cues\s*\(/);
+  assert.match(saver.block, /\.map\s*\(/);
+  assert.match(saver.block, /\.\.\.\w+/);
+  assert.match(saver.block, new RegExp(`${emphasisField}\\s*:`));
   assert.match(
     editorComponent,
     /captionWordOptions\s*\(\s*(?:draft|cue\.text)\s*\)/,
     "The picker must derive selectable English words from each cue's current text",
   );
   assert.match(editorComponent, /wordOptions\.map\s*\(/);
-  const selectionHelper = editorComponent.match(
-    /const\s+(\w*(?:Emphasis|Highlight)\w*)\s*=\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,220}?onSetEmphasis\(\s*cue\.id\s*,\s*\w+\s*\)/i,
-  );
-  const wordSelectionIsWired =
-    /onClick=\{\s*\(\)\s*=>\s*onSetEmphasis\(\s*cue\.id\s*,\s*(?:word|token)\s*\)\s*\}/i.test(
-      editorComponent,
-    ) ||
-    Boolean(
-      selectionHelper &&
-        new RegExp(
-          `onClick=\\{\\s*\\(\\)\\s*=>\\s*${escapeRegExp(selectionHelper[1])}\\(\\s*(?:word|token)\\s*\\)\\s*\\}`,
-          "i",
-        ).test(editorComponent),
-    );
-  assert.ok(
-    wordSelectionIsWired,
+  assert.match(
+    editorComponent,
+    /onClick=\{\s*\(\)\s*=>\s*setDraftEmphasis\(\s*(?:word|token)\s*\)\s*\}/i,
     "A word control must save that word on the matching cue",
   );
-  const clearSelectionIsWired =
-    /onSetEmphasis\(\s*cue\.id\s*,\s*(?:null|["']{2})\s*\)/.test(
-      editorComponent,
-    ) ||
-    Boolean(
-      selectionHelper &&
-        new RegExp(
-          `${escapeRegExp(selectionHelper[1])}\\(\\s*(?:null|["']{2})\\s*\\)`,
-        ).test(editorComponent),
-    );
-  assert.ok(
-    clearSelectionIsWired,
+  assert.match(
+    editorComponent,
+    /setDraftEmphasis\(\s*(?:null|["']{2})\s*\)/,
     "Every cue needs a control that explicitly removes its highlight",
   );
   assert.match(
@@ -265,35 +231,47 @@ test("TC-CAP-HIGHLIGHT-002 English words can be selected per cue and the selecti
     "Highlight controls must expose their selected purpose/state accessibly",
   );
   assert.match(
+    editorComponent,
+    /onSave\(\s*cue\.id\s*,\s*nextText\s*,\s*nextEmphasis\s*\)/,
+    "Text and highlight must be submitted atomically",
+  );
+  assert.match(
     source,
-    new RegExp(`onSetEmphasis=\\{${escapeRegExp(highlighter.name)}\\}`),
-    "The per-cue controls must use the immutable cue-highlight callback",
+    new RegExp(`onSave=\\{${escapeRegExp(saver.name)}\\}`),
+    "The editor must wire its atomic save callback",
   );
 });
 
 test("TC-CAP-HIGHLIGHT-003 editing text reconciles a highlight that is no longer a word in the cue", async () => {
   const source = await studioSourcePromise;
-  const editor = topLevelCallback(
+  const saver = topLevelCallback(
     source,
-    /(?:update|edit).*cue|cue.*(?:update|edit)/i,
-    "cue-text edit",
+    /save.*(?:transcript|caption)?.*cue|save.*cue/i,
+    "atomic cue save",
+  );
+  const editorComponent = between(
+    source,
+    "function CaptionCueEditor",
+    "function formatCueTime",
   );
 
   assert.match(
-    editor.block,
+    saver.block,
     new RegExp(emphasisField),
-    "Text editing must also consider the cue's selected highlight",
+    "Saving text must also consider the cue's selected highlight",
   );
   assert.match(
-    editor.block,
+    saver.block,
     /\bnull\b|["']{2}/,
     "An invalid selection must be cleared to the explicit no-highlight state",
   );
   assert.match(
-    editor.block,
+    saver.block,
     /normaliz|reconcil|valid|retain|includes\s*\(|some\s*\(|has\w*Word/i,
     "The selected word must be compared with the edited English words",
   );
+  assert.match(editorComponent, /setDraftEmphasis\s*\(\s*\(\w+\)\s*=>/);
+  assert.match(editorComponent, /captionContainsWord\(\s*nextText\s*,/);
 });
 
 test("TC-CAP-RENDER-001 preview and captured export pass the active cue's manual highlight to the renderer", async () => {
