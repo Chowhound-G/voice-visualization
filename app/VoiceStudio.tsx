@@ -333,6 +333,8 @@ function CaptionCueEditor({
       : null;
   const isDirty =
     draft !== cue.text || draftEmphasis !== cue.emphasizedWord;
+  const editorId = `caption-editor-${cue.id}`;
+  const editorStatusId = `${editorId}-status`;
 
   const saveDraft = () => {
     const nextText = draft.slice(0, 180);
@@ -346,13 +348,36 @@ function CaptionCueEditor({
 
   return (
     <div className="cue-editor">
+      <div className="cue-editor-heading">
+        <div>
+          <span>Editing caption {String(index + 1).padStart(2, "0")}</span>
+          <strong>
+            {cue.start.toFixed(1)}s <i aria-hidden="true">→</i>{" "}
+            {cue.end.toFixed(1)}s
+          </strong>
+        </div>
+        <button
+          className="cue-editor-close"
+          type="button"
+          onClick={onCancel}
+          aria-label={`Cancel editing caption ${index + 1}`}
+        >
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      <label className="cue-editor-label" htmlFor={editorId}>
+        Caption text
+      </label>
       <textarea
+        id={editorId}
         autoFocus
         value={draft}
-        rows={3}
+        rows={6}
         maxLength={180}
         spellCheck
+        aria-describedby={editorStatusId}
         aria-label={`Edit caption ${index + 1}`}
+        placeholder="Type the words that should appear in this part of the video…"
         onChange={(event) => {
           const nextText = event.target.value;
           setDraft(nextText);
@@ -376,47 +401,56 @@ function CaptionCueEditor({
           }
         }}
       />
-      <div className="cue-editor-status" aria-live="polite">
+      <div
+        className="cue-editor-status"
+        id={editorStatusId}
+        aria-live="polite"
+      >
         <span>{isDirty ? "Unsaved changes" : "Ready to edit"}</span>
-        <span>⌘/Ctrl + Enter to save · Esc to cancel</span>
+        <span>{draft.length}/180 · ⌘/Ctrl + Enter to save</span>
       </div>
       <div
         className="cue-emphasis"
         role="group"
         aria-label={`Highlighted word for caption ${index + 1}`}
       >
-        <span>Highlight</span>
-        <button
-          type="button"
-          className={draftEmphasis === undefined ? "is-selected" : ""}
-          aria-pressed={draftEmphasis === undefined}
-          onClick={() => setDraftEmphasis(undefined)}
-        >
-          Auto
-        </button>
-        <button
-          type="button"
-          className={draftEmphasis === null ? "is-selected" : ""}
-          aria-pressed={draftEmphasis === null}
-          onClick={() => setDraftEmphasis(null)}
-        >
-          None
-        </button>
-        {wordOptions.map((word) => {
-          const normalizedWord = normalizeCaptionWord(word);
-          const isSelected = selectedWord === normalizedWord;
-          return (
-            <button
-              type="button"
-              key={normalizedWord}
-              className={isSelected ? "is-selected" : ""}
-              aria-pressed={isSelected}
-              onClick={() => setDraftEmphasis(word)}
-            >
-              {word}
-            </button>
-          );
-        })}
+        <div className="cue-emphasis-heading">
+          <span>Highlighted word</span>
+          <small>Choose one word, let Auto decide, or use None.</small>
+        </div>
+        <div className="cue-emphasis-options">
+          <button
+            type="button"
+            className={draftEmphasis === undefined ? "is-selected" : ""}
+            aria-pressed={draftEmphasis === undefined}
+            onClick={() => setDraftEmphasis(undefined)}
+          >
+            Auto
+          </button>
+          <button
+            type="button"
+            className={draftEmphasis === null ? "is-selected" : ""}
+            aria-pressed={draftEmphasis === null}
+            onClick={() => setDraftEmphasis(null)}
+          >
+            None
+          </button>
+          {wordOptions.map((word) => {
+            const normalizedWord = normalizeCaptionWord(word);
+            const isSelected = selectedWord === normalizedWord;
+            return (
+              <button
+                type="button"
+                key={normalizedWord}
+                className={isSelected ? "is-selected" : ""}
+                aria-pressed={isSelected}
+                onClick={() => setDraftEmphasis(word)}
+              >
+                {word}
+              </button>
+            );
+          })}
+        </div>
       </div>
       <div className="cue-editor-actions">
         <button type="button" className="cue-cancel-button" onClick={onCancel}>
@@ -1738,7 +1772,7 @@ export function VoiceStudio() {
         </nav>
 
         <div className="prototype-badge">
-          <span aria-hidden="true" /> Prototype 01
+          <span aria-hidden="true" /> Local AI studio
         </div>
       </header>
 
@@ -2080,7 +2114,7 @@ export function VoiceStudio() {
               <h2 id="transcript-heading">Timed transcript</h2>
               {transcriptionState === "ready" ? (
                 <button
-                  className="text-button"
+                  className="text-button caption-edit-button"
                   type="button"
                   onClick={() => {
                     if (editingCueId) {
@@ -2192,6 +2226,10 @@ export function VoiceStudio() {
 
             {transcriptionState === "ready" && transcriptCues.length > 0 && (
               <>
+                <p className="transcript-helper">
+                  Click any caption to edit it. Timing stays locked, and saved
+                  changes flow directly into the preview and exported video.
+                </p>
                 <div
                   className={`caption-timeline ${editingCueId ? "is-editing" : ""}`}
                   aria-label="Synced subtitle cues"

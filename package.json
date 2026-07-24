@@ -1,7 +1,17 @@
 {
-  "name": "site-creator-vinext-starter",
+  "name": "living-transcript",
   "version": "0.1.0",
+  "description": "Local-first voice visualization studio with editable Whisper captions and reactive video export.",
+  "license": "MIT",
   "private": true,
+  "keywords": [
+    "faster-whisper",
+    "speech-to-text",
+    "voice-visualization",
+    "captions",
+    "canvas",
+    "local-ai"
+  ],
   "engines": {
     "node": ">=22.13.0"
   },
